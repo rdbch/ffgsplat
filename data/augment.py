@@ -109,9 +109,17 @@ def augment(
     cfg: AugmentConfig, means: torch.Tensor, camtoworlds: torch.Tensor, grid_size: float
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], float]:
     """Return (means, camtoworlds, grid_coord-or-None, scale s); identity if disabled."""
+    return augment_with_rotation(cfg, means, camtoworlds, grid_size)[:4]
+
+
+def augment_with_rotation(
+    cfg: AugmentConfig, means: torch.Tensor, camtoworlds: torch.Tensor, grid_size: float
+) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], float, torch.Tensor]:
+    """`augment` + the orthogonal `R` [3, 3] it applied (identity if disabled), e.g.
+    to rotate per-point normals the same way."""
     if not cfg.enabled:
-        return means, camtoworlds, None, 1.0
+        return means, camtoworlds, None, 1.0, torch.eye(3, device=means.device, dtype=means.dtype)
     R, s = sample_similarity(cfg, means.device)
     means, camtoworlds = apply_similarity(R, s, means, camtoworlds)
     grid_coord = jittered_grid_coord(means, grid_size) if cfg.voxel_jitter else None
-    return means, camtoworlds, grid_coord, s
+    return means, camtoworlds, grid_coord, s, R.to(means.dtype)
