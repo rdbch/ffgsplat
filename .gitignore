@@ -14,3 +14,16 @@ dist/
 results/
 outputs/
 wandb/
+# Local snapshots and backups (not part of the history)
+backups/
+*.bak_*
+# Symlinks into $WORK/viewers (outside the repo)
+docs/200_assets/aug_figure
+docs/200_assets/da3_clean
+docs/200_assets/distance
+docs/200_assets/infer_031
+docs/200_assets/infer_036k
+docs/200_assets/resplat
+docs/200_assets/sky_viewer
+docs/200_assets/sonata_pca
+docs/200_assets/voxel_grid
