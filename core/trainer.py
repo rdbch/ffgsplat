@@ -460,6 +460,9 @@ class BackboneConfig:
     encoder_optim: str = "muon"
     # Steps with the encoder frozen at the start (decoder / heads warm up first).
     freeze_steps: int = 0
+    # (2026-12-05) Utonia encoder + hypercolumn projections under bf16 autocast (its sparse convs run fp16:
+    # spconv has no bf16; its attention is bf16 through flash-attn anyway); the output is cast to fp32.
+    bf16: bool = False
     # Speed: after `freeze_steps`, the encoder gets gradients only every this many steps
     # (no encoder backward on the others). 1 = every step.
     update_every: int = 1
@@ -584,6 +587,9 @@ class HeadConfig:
     neck_global_rope_scale: float = 1.0
     neck_pool: str = "max"
     neck_checkpoint: bool = True
+    # (2026-12-05) The neck's blocks under bf16 autocast (attention already bf16 through flash-attn);
+    # the residual h + delta stays fp32.
+    neck_bf16: bool = False
 
 
 @dataclass
@@ -904,6 +910,23 @@ class Trainer:
                 torch.backends.cudnn.benchmark = True
         elif in_cfg.image_source != "none":
             raise ValueError(f"input.image_source must be none or convnext, got {in_cfg.image_source!r}")
+        if self.model.image_xattn is not None and self.cfg.input.get("image_stream_xattn_bf16", False):
+            self.model.image_xattn.bf16 = True
+            if self.is_main:
+                print("(bf16 xattn) geo_xattn fusion blocks under bf16 autocast")
+        if self.cfg.head.get("neck_bf16", False):
+            if self.model.neck is None:
+                raise ValueError("head.neck_bf16 needs head.neck")
+            self.model.neck.bf16 = True
+            if self.is_main:
+                print("(bf16 neck) neck blocks under bf16 autocast")
+        bb_cfg = self.cfg.get("backbone")
+        if bb_cfg is not None and bb_cfg.get("bf16", False):
+            if not hasattr(self.model.backbone, "stage_channels"):
+                raise ValueError("backbone.bf16 needs backbone.name=utonia")
+            self.model.backbone.bf16 = True
+            if self.is_main:
+                print("(bf16 utonia) Utonia encoder + hypercolumn under bf16 autocast (sparse convs fp16)")
         if self.is_main and self.model.image_xattn is not None:
             n = sum(p.numel() for p in self.model.image_xattn.parameters()) / 1e6
             print(f"(040) image stream fusion geo_xattn: levels {self._image_level_channels()}, "

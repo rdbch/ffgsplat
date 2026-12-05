@@ -33,6 +33,7 @@ checkpoints), as in Utonia (`shuffle_orders`), in eval too.
 """
 import sys
 
+import contextlib
 import torch
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
@@ -194,6 +195,15 @@ class UtoniaNeck(nn.Module):
             self.last_num_tokens = nt
         self.last_num_voxels = nv
 
+        # (2026-12-05) `head.neck_bf16`: the blocks under bf16 autocast (the checkpoints recompute under it too).
+        amp = (torch.autocast("cuda", dtype=torch.bfloat16) if getattr(self, "bf16", False) and h.is_cuda
+               else contextlib.nullcontext())
+        with amp:
+            delta = self._blocks(v_in, point, tokens, indices if tokens is not None else None,
+                                 idx_ptr if tokens is not None else None, cluster if tokens is not None else None)
+        return h + delta.to(h.dtype)[inverse]
+
+    def _blocks(self, v_in, point, tokens, indices, idx_ptr, cluster):
         v = v_in
         for s in range(self.stages):
             for blk in self.local[s]:
@@ -203,4 +213,4 @@ class UtoniaNeck(nn.Module):
         delta = v - v_in
         if self.out_proj is not None:
             delta = self.out_proj(delta)
-        return h + delta[inverse]
+        return delta

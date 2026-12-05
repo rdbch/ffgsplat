@@ -87,9 +87,17 @@ class LevelCrossAttention(nn.Module):
         self.out_channels = out_channels
         self.chunk = chunk
         self.grad_checkpoint = grad_checkpoint
+        self.bf16 = False   # (2026-12-05) `input.image_stream_xattn_bf16`: _run under bf16 autocast
 
     def _run(self, geom, levels):
         """geom [n, G (+extra)], levels [n, sum(level_channels)] -> [n, out] (state mode: [n, d])."""
+        if self.bf16 and geom.is_cuda:
+            # Inside the checkpointed function, so the backward's recompute runs in bf16 too.
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                return self._run_blocks(geom, levels)
+        return self._run_blocks(geom, levels)
+
+    def _run_blocks(self, geom, levels):
         parts = levels.split(self.level_channels, dim=1)
         t = torch.stack([p(nm(x)) for x, nm, p in zip(parts, self.level_norms, self.level_proj)], dim=1)
         t = t + self.level_emb.to(t.dtype)

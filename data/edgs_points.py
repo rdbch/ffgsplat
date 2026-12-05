@@ -140,6 +140,9 @@ class InputConfig:
     image_stream_xattn_mlp_ratio: int = 2
     image_stream_xattn_self_layers: int = 0
     image_stream_xattn_chunk: int = 131072
+    # (2026-12-05) The geo_xattn fusion's blocks (`LevelCrossAttention._run`) under bf16 autocast: Linear /
+    # einsum in bf16, LayerNorm / softmax fp32 (autocast's rules); weights, optimizer and the fused output stay fp32.
+    image_stream_xattn_bf16: bool = False
     image_stream_xattn_checkpoint: bool = True
     # Seed of the `max_points` subset (independent of the training RNG).
     seed: int = 0

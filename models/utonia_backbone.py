@@ -20,6 +20,7 @@ concatenation). No pretrained decoder exists; this one is new (random init).
 import os
 import sys
 
+import contextlib
 import torch
 import torch.nn as nn
 
@@ -91,7 +92,17 @@ class UtoniaBackbone(nn.Module):
             "offset": torch.tensor([num_vox], device=xyz.device),
             "grid_size": self.grid_size,
         }
-        out = self.encoder(data)
+        # (2026-12-05) `backbone.bf16`: encoder + hypercolumn under bf16 autocast, output back to fp32.
+        amp = (torch.autocast("cuda", dtype=torch.bfloat16) if getattr(self, "bf16", False) and xyz.is_cuda
+               else contextlib.nullcontext())
+        with amp:
+            out = self.encoder(data)
+            acc = self._hypercolumn(out, num_vox)
+        point.feat = acc.float()[inverse]
+        self.last_num_voxels = num_vox
+        return point
+
+    def _hypercolumn(self, out, num_vox):
 
         # Hypercolumn: deepest stage first, projected, upcast and added stage by stage.
         stages = [out]
@@ -110,6 +121,4 @@ class UtoniaBackbone(nn.Module):
             acc = y[st["pooling_inverse"]] if s > 0 else y
         if acc.shape[0] != num_vox:
             raise RuntimeError(f"hypercolumn has {acc.shape[0]} rows, expected {num_vox} voxels")
-        point.feat = acc[inverse]
-        self.last_num_voxels = num_vox
-        return point
+        return acc
