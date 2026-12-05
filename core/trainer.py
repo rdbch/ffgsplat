@@ -27,7 +27,7 @@ from torchmetrics.image import (
     StructuralSimilarityIndexMeasure,
 )
 
-from data.augment import augment, max_expansion
+from data.augment import augment_with_rotation, max_expansion
 from data.datasets.colmap import Dataset, DatasetConfig, Parser, ParserConfig
 from data.edgs_points import feature_layout, load_edgs_points, validate_input_config
 from models.point_model import LitePtGSModel
@@ -74,11 +74,19 @@ def _collate_camera_batch(batch: List[Dict[str, Any]]) -> Dict[str, Any]:
         values = [item[key] for item in batch]
         if key in ("K", "camtoworld", "image"):
             out[key] = torch.stack(values, dim=0)
-        elif key in ("image_id", "scene"):
+        elif key in ("image_id", "scene", "image_index"):
             out[key] = torch.tensor(values)
         else:
             out[key] = values
     return out
+
+
+def batch_hw(batch) -> Tuple[int, int]:
+    """(height, width) of `batch`'s views: from its images, or from `image_hw` when the
+    loader read none (`data.image_source=pkg`, decoded later by `Trainer._batch_pixels`)."""
+    if "image" in batch:
+        return tuple(batch["image"].shape[1:3])
+    return tuple(batch["image_hw"][0])
 
 
 def percentile_radius(means: torch.Tensor, percentile: float) -> float:
@@ -153,6 +161,38 @@ class _MultiSceneDataset(torch.utils.data.Dataset):
         return item
 
 
+def view_clusters(camtoworlds, k, iters=50, seed=0):
+    """K-means of one scene's training cameras by viewpoint -> k lists of view indices
+    (k = min(k, #views)). Each camera is [its center, its look point], the look point
+    being the point of its viewing ray (OpenCV +z) nearest the scene origin (the
+    normalized frame's centre; at least 0.1 x the camera's distance ahead), so cameras
+    at different places looking at different parts of the scene separate. k-means++
+    init, seeded: the same clusters every run / rank. Empty clusters are re-seeded at
+    the point farthest from its centre."""
+    c2w = torch.as_tensor(np.asarray(camtoworlds), dtype=torch.float64)
+    c, f = c2w[:, :3, 3], c2w[:, :3, 2]
+    t = torch.maximum((-c * f).sum(1), 0.1 * c.norm(dim=1))
+    x = torch.cat([c, c + t[:, None] * f], 1)
+    n = len(x)
+    k = min(k, n)
+    g = torch.Generator().manual_seed(seed)
+    centres = [x[int(torch.randint(n, (1,), generator=g))]]
+    for _ in range(1, k):
+        d = torch.cdist(x, torch.stack(centres)).min(1).values ** 2
+        centres.append(x[int(torch.multinomial(d / d.sum(), 1, generator=g))])
+    centres = torch.stack(centres)
+    for _ in range(iters):
+        lab = torch.cdist(x, centres).argmin(1)
+        for j in range(k):
+            m = lab == j
+            if m.any():
+                centres[j] = x[m].mean(0)
+            else:
+                centres[j] = x[int((x - centres[lab]).norm(dim=1).argmax())]
+    lab = torch.cdist(x, centres).argmin(1)
+    return [torch.nonzero(lab == j).squeeze(1).tolist() for j in range(k) if (lab == j).any()]
+
+
 class _RandomSceneBatchSampler(torch.utils.data.Sampler):
     """Endless batches of `batch_size` views of one scene, picked uniformly at
     random each batch (so each rank renders a random scene each step). Views
@@ -163,11 +203,19 @@ class _RandomSceneBatchSampler(torch.utils.data.Sampler):
     `data.train_view_sampling="knn"`): the next view of the shuffled order is
     the anchor, and the batch is it + its `batch_size - 1` nearest views by
     camera-center distance (fewer if the scene has fewer views), so the
-    views overlap (and frustum culling keeps less)."""
+    views overlap (and frustum culling keeps less).
 
-    def __init__(self, sizes, batch_size, positions=None):
+    With `clusters` (per scene, a list of view-index lists from
+    `view_clusters`, `data.train_view_sampling="cluster"`): every batch takes
+    `per_cluster` random views from each cluster (with replacement only if a
+    cluster is smaller), trimmed to `batch_size`, so a batch covers the whole
+    scene instead of one neighbourhood."""
+
+    def __init__(self, sizes, batch_size, positions=None, clusters=None, per_cluster=1):
         self.sizes = list(sizes)
         self.batch_size = batch_size
+        self.clusters = clusters
+        self.per_cluster = per_cluster
         self.neighbors = None
         if positions is not None:
             self.neighbors = []
@@ -183,6 +231,16 @@ class _RandomSceneBatchSampler(torch.utils.data.Sampler):
         pos = [0] * len(self.sizes)
         while True:
             scene = int(torch.randint(len(self.sizes), ()))
+            if self.clusters is not None:
+                batch = []
+                for c in self.clusters[scene]:
+                    k = self.per_cluster
+                    pick = torch.randperm(len(c))[:k] if len(c) >= k else torch.randint(len(c), (k,))
+                    batch.extend((scene, c[int(j)]) for j in pick)
+                while len(batch) < self.batch_size:  # fewer clusters than asked (small scene)
+                    batch.append((scene, int(torch.randint(self.sizes[scene], ()))))
+                yield batch[: self.batch_size]
+                continue
             if self.neighbors is not None:
                 if pos[scene] == len(orders[scene]):
                     orders[scene] = torch.randperm(self.sizes[scene]).tolist()
@@ -221,6 +279,9 @@ class Scene:
     # Fixed PE divider r (`input.pos_radius="sigma"`), in the scene frame; None =
     # percentile of the points (as before).
     fixed_pos_radius: Optional[float] = None
+    # Utonia frame = (training frame, shifted) x utonia_scale (`backbone.coord_scale_mode=height`;
+    # 1.0 otherwise), on top of `backbone.coord_scale`.
+    utonia_scale: float = 1.0
 
 
 @dataclass
@@ -250,12 +311,23 @@ class DataConfig:
     # How a multi-scene training batch's views are picked (`_RandomSceneBatchSampler`):
     # "random" = the next `train_batch_size` views of the scene's shuffled order;
     # "knn" = the next view of that order + its `train_batch_size - 1` nearest
-    # training views by camera center.
+    # training views by camera center; "cluster" = the scene's training views
+    # k-means-clustered by viewpoint (center + look point, `view_clusters`) into
+    # ceil(train_batch_size / train_views_per_cluster) clusters, and each batch takes
+    # `train_views_per_cluster` random views from every cluster: whole-scene coverage.
     train_view_sampling: str = "random"
+    train_views_per_cluster: int = 1
     train_num_workers: int = 4
     train_shuffle: bool = True
     train_pin_memory: bool = False
     train_drop_last: bool = False
+
+    # Where every image comes from, training targets and eval ground truth alike:
+    # "png" = the parser's image files, read (and undistorted) in the loader workers;
+    # "pkg" = the scene's JPEG package (`input.image_pkg_dir`, q95, already undistorted,
+    # frame order = the parser's), decoded on the GPU with nvjpeg in the main process,
+    # the same frames the ConvNeXt stream reads. The loader workers then read no image.
+    image_source: str = "png"
 
     eval_patch_size: Optional[int] = None
     eval_load_depths: bool = False
@@ -359,6 +431,55 @@ class ModelConfig:
 
 
 @dataclass
+class BackboneConfig:
+    """Which point backbone (033). "litept": LitePT from `model` (default, unchanged).
+    "utonia" / "utonia_small" / "utonia_tiny": the pretrained Utonia encoder
+    (models/utonia_backbone.py) + a hypercolumn decoder to `out_channels`; needs
+    `input.backbone_input=utonia`; `model` (LitePT) is then unused."""
+
+    name: str = "litept"
+    # Utonia repo (on sys.path) and checkpoint folder (downloaded from HF if missing).
+    repo: str = "/projects/hpc/radub/GitHub/Utonia"
+    ckpt_dir: str = "/projects/hpc/radub/.cache/utonia/ckpt"
+    # Utonia frame = training frame x coord_scale (its voxel is 0.01 there).
+    coord_scale: float = 1.0
+    # (036) Voxel size of Utonia's tokens (its frame; the stages are x2 each). 0.01 = Utonia's own.
+    # Coarser = fewer tokens and a wider attention field per patch, at unchanged coordinate scale.
+    grid_size: float = 0.01
+    drop_path: float = 0.0
+    out_channels: int = 96
+    # False: same architecture, random init (separates pretraining from architecture).
+    pretrained: bool = True
+    # LR of the Utonia encoder = (muon_lr | lr) x lr_mult, in groups of its own; the
+    # hypercolumn projections use the normal LR.
+    lr_mult: float = 0.1
+    # Optimizer of the encoder with optimizer.name=muon: "muon" = its hidden Linears
+    # (attention qkv / proj, MLP fc1 / fc2, CPE and pooling Linears) on Muon at
+    # muon_lr x lr_mult, the rest (stem = input layer, norms, biases, sparse-conv
+    # kernels, LayerScale) on AdamW at lr x lr_mult; "adamw" = all on AdamW.
+    encoder_optim: str = "muon"
+    # Steps with the encoder frozen at the start (decoder / heads warm up first).
+    freeze_steps: int = 0
+    # Speed: after `freeze_steps`, the encoder gets gradients only every this many steps
+    # (no encoder backward on the others). 1 = every step.
+    update_every: int = 1
+    # Per-scene scale of the Utonia input. "fixed": coord_scale only. "height": as Utonia's
+    # recipe for image-lifted (video) point clouds, each scene scaled so the height of its
+    # points (z, 1st-99th percentile, sky excluded; DL3DV) is `target_height` (Utonia: 3),
+    # then x coord_scale. Meant with `dl3dv.align_up` (z = up).
+    coord_scale_mode: str = "fixed"
+    target_height: float = 3.0
+    # "spacing": density-matched instead, each scene scaled so that a forward's scene points
+    # (a random `num_points` subset, sky excluded) voxelized at Utonia's 0.01 hold
+    # `target_points_per_voxel` points per occupied voxel on average (Utonia's pretraining
+    # input is dense surfaces after GridSample: a few points per voxel, neighbours
+    # occupied); clipped to [spacing_scale_min, spacing_scale_max].
+    target_points_per_voxel: float = 1.5
+    spacing_scale_min: float = 0.25
+    spacing_scale_max: float = 4.0
+
+
+@dataclass
 class HeadConfig:
     """Config for `LitePtGSModel`'s per-point GS-parameter head."""
 
@@ -373,10 +494,28 @@ class HeadConfig:
     # checkpoints have 99.9% of max-axis scales below ~0.5, a few far-background
     # ones larger.
     max_scale: float = 1.0
+    # Per-point reference scale. "none": every Gaussian starts at `init_scale`.
+    # "knn" (DL3DV only): each Gaussian's log-scale is a residual on its input
+    # point's reference scale s_ref = RMS distance to its 3 nearest neighbours in
+    # the scene's full cloud (as `simple_trainer.py`'s init; sky points among the
+    # sky points), precomputed per scene (`dl3dv.scale_ref_dir`,
+    # scripts/032_knn_scale_ref.py), x (N_full / N_forward)^(1/3) for the
+    # sparser random subset of a forward, x the augmentation scale, x
+    # `scale_ref_mult`; capped at max_scale / 2. At zero head output every
+    # Gaussian has exactly that scale.
+    scale_ref: str = "none"
+    scale_ref_mult: float = 1.0
+    # Multiplies the head's raw scale output (bias init divided by it, so the
+    # init is unchanged): with Adam ~ `scale_gain` x the effective LR on the
+    # scales only (simple_trainer's scales_lr is ~10x its means / features LR).
+    scale_gain: float = 1.0
     # Max |offset| per axis of the predicted position offsets added to every
     # input point (world units, the `trainer.point_grid_size` frame); bounded
     # by `max_offset * tanh`. 0 disables the offset head (no extra weights).
     max_offset: float = 0.0
+    # input.backbone_input=utonia: LayerNorm on each stream (backbone output + skip,
+    # image stream) before they are concatenated for the head MLP.
+    fusion_norm: bool = True
     # Skip from the backbone's input ([rgb | projected features | PE], before
     # LitePT's stem) to the head: "none", "add" (zero-initialized Linear(x0)
     # added to the backbone output) or "concat" (GELU(Linear(x0 -> skip_dim))
@@ -387,6 +526,22 @@ class HeadConfig:
     hidden_dim: int = 0
     # Predict `sh0` as a residual on the input rgb (needs "rgb" in input.features).
     color_residual: bool = False
+    # Sky points (`input.sky`) keep only their view-independent colour: their
+    # `shN` is set to zero after the head, in training and eval, so it is neither
+    # rendered nor given a gradient. Scene points are unchanged.
+    sky_sh0_only: bool = False
+    # (036) One output Linear per parameter type (scales, quats, opacities, sh0, shN)
+    # instead of one for all, same init: each is its own optimizer group
+    # (`optimizer.head_lr_mult`) and its gradient into the shared features is logged.
+    split: bool = False
+    # (036, needs `split`) The gradient shN sends into the shared features is scaled
+    # down to sh0's norm whenever it is larger (per micro-batch), so the 45
+    # view-dependent channels never drive the shared features harder than base colour.
+    shn_trunk_cap: bool = False
+    # (036, needs input.image_source=convnext for the reference views) Per-point offset
+    # bound = max(`max_offset`, frac x distance to the point's reference camera) instead
+    # of `max_offset` for every point; sky points keep `max_offset`. 0 = off.
+    offset_bound_frac: float = 0.0
 
 
 @dataclass
@@ -421,6 +576,18 @@ class TrainerConfig:
     # cast back to fp32. spconv 2.3 has no bf16 kernels: under bf16 autocast its
     # sparse convs run in fp16 (and LitePT's attention is fp16 for flash-attn anyway).
     amp: str = "none"
+    # ---- speed options (defaults = the behaviour before) ----
+    # Section timers: wall time of the update's parts as `t_*` metrics (CUDA synced at each
+    # boundary, so the step is a few % slower).
+    time_sections: bool = False
+    # Views per `rasterization` call (1 = one at a time: lowest memory). Same loss / gradients.
+    render_views_per_call: int = 1
+    # Before step `low_res_until`: render and compare at 1 / `low_res_factor` of the resolution
+    # (targets area-averaged, intrinsics scaled). 0 = off.
+    low_res_until: int = 0
+    low_res_factor: int = 2
+    # torch.backends.cudnn.benchmark (ConvNeXt's convs see two input sizes: full chunks, last chunk).
+    cudnn_benchmark: bool = False
     # Profiling: record the CUDA allocations of the first `memory_snapshot_steps`
     # training steps, dump them to `<output_dir>/memory_snapshot_rank<r>.pickle`
     # (view at pytorch.org/memory_viz) and stop. 0 = off.
@@ -435,6 +602,11 @@ class TrainerConfig:
     num_steps: int = 100
     # Evaluate on the full eval split every this many steps (and at the last step).
     eval_every: int = 1000
+    # input.backbone_input=utonia: every this many steps (at an eval step), evaluate
+    # once more with the image stream and once with the backbone stream replaced by
+    # zeros (after their LayerNorm), logged as `<group>_no_image/...` and
+    # `<group>_no_point/...`. 0 = off.
+    stream_ablation_every: int = 0
     # LPIPS backbone, as `simple_trainer.py`'s `lpips_net` ("alex" or "vgg").
     lpips_net: str = "alex"
     # Log the first this many eval views (GT | render) to wandb at each eval;
@@ -453,6 +625,13 @@ class TrainerConfig:
     init_from: Optional[str] = None
     # Log train metrics (stdout + wandb) every this many steps.
     log_train_steps: int = 5
+    # (038) Debug monitors, every `log_debug_every` steps (a multiple of log_train_steps; off: nothing computed). `fullres/*`: the full-resolution
+    # stem's gradient norm (after the all-reduce, before clipping), its LayerNorm gain / bias and the
+    # image MLP's first-layer column norms per input level (rgb / stage1 / stage2 / stem). `lossgrad/*`:
+    # gradients of the weighted loss terms (l1, ssim, perceptual) on the render of the first view of
+    # the first micro-batch (autograd.grad to the render only: parameter gradients are untouched).
+    log_debug_grads: bool = False
+    log_debug_every: int = 50
     # Log one random view of the batch (GT | render, side by side) to wandb
     # every this many steps.
     log_train_images_steps: int = 50
@@ -463,6 +642,16 @@ class TrainerConfig:
     point_grid_size: float = 0.01
     # Loss and rendering settings, same meaning/defaults as `simple_trainer.py`.
     ssim_lambda: float = 0.2
+    # (036, change 11) VGG-19 perceptual loss as ReSplat / Long-LRM train with
+    # (`models/perceptual_loss.py`; ReSplat's weight is 0.5, next to L1 at 1.0), added to the
+    # per-view loss: l1 * (1 - ssim_lambda) + ssim * ssim_lambda + perceptual_lambda * perceptual.
+    # 0 = off (the network is not built). `perceptual_half_res` computes it on the half-size
+    # images (ReSplat's memory saver at 540x960).
+    perceptual_lambda: float = 0.0
+    perceptual_half_res: bool = False
+    # VGG blocks under bf16 autocast (feature differences and the loss in fp32).
+    perceptual_bf16: bool = False
+    perceptual_weights: str = "/projects/hpc/radub/GitHub/resplat/pretrained/imagenet-vgg-verydeep-19.mat"
     # MCMC's regularizers (`simple_trainer.py`'s `opacity_reg`/`scale_reg`,
     # 0.01 each in its MCMC preset): weight on the mean activated opacity and
     # the mean activated scale over all Gaussians, pushing them to be as
@@ -582,6 +771,13 @@ class Trainer:
         # output, plus the positional encoding when it is concatenated to the input.
         in_cfg = self.cfg.input
         in_channels = self.direct_channels + (in_cfg.feature_mlp_dim if self.feature_channels else 0)
+        utonia = in_cfg.backbone_input == "utonia"
+        if utonia:
+            # [xyz | rgb | normal]; image features + sky flag go to the image stream.
+            if not self.feature_channels and in_cfg.image_source == "none":
+                raise ValueError("input.backbone_input=utonia needs image features (input.features, "
+                                 "input.image_source) or input.sky")
+            in_channels = 9
         if in_cfg.pos_encoding != "none":
             # The encoding is centered at the scene origin and scaled by the
             # points' spread: only meaningful in the normalized frame.
@@ -599,13 +795,24 @@ class Trainer:
             init_scale=self.cfg.head.init_scale,
             init_opacity=self.cfg.head.init_opacity,
             max_scale=self.cfg.head.max_scale,
+            scale_ref=self.cfg.head.scale_ref,
+            scale_ref_mult=self.cfg.head.scale_ref_mult,
+            scale_gain=self.cfg.head.scale_gain,
             max_offset=self.cfg.head.max_offset,
             skip=self.cfg.head.skip,
             skip_dim=self.cfg.head.skip_dim,
             hidden_dim=self.cfg.head.hidden_dim,
             color_residual=self.cfg.head.color_residual,
-            direct_channels=self.direct_channels,
-            feature_channels=self.feature_channels,
+            direct_channels=9 if utonia else self.direct_channels,
+            feature_channels=0 if utonia else self.feature_channels,
+            backbone_input=in_cfg.backbone_input,
+            image_channels=(self.feature_channels + self._image_encoder_channels()) if utonia else 0,
+            image_dim=in_cfg.image_stream_dim,
+            image_layers=in_cfg.image_stream_layers,
+            image_out=in_cfg.get("image_stream_out"),
+            fusion_norm=self.cfg.head.fusion_norm,
+            utonia_cfg=self._utonia_cfg(),
+            split_head=self.cfg.head.split,
             feature_mlp_dim=self.cfg.input.feature_mlp_dim,
             feature_mlp_layers=self.cfg.input.feature_mlp_layers,
             pos_encoding=in_cfg.pos_encoding,
@@ -616,6 +823,24 @@ class Trainer:
             pos_norm=in_cfg.pos_norm,
             pos_clamp_percentile=in_cfg.pos_clamp_percentile,
         ).to(self.device)
+        if in_cfg.image_source == "convnext":
+            if not utonia:
+                raise ValueError("input.image_source=convnext needs input.backbone_input=utonia")
+            from models.image_encoder import ConvNeXtImageEncoder
+            self.model.image_encoder = ConvNeXtImageEncoder(
+                in_cfg.image_encoder_weights, pretrained=in_cfg.image_encoder_pretrained,
+                chunk=in_cfg.image_encoder_chunk, grad_checkpoint=in_cfg.image_encoder_checkpoint,
+                verbose=self.is_main, fullres=self._fullres_cfg()).to(self.device)
+            if self.model.image_encoder.out_channels + 1 != self._image_encoder_channels():
+                raise RuntimeError(f"image encoder: {self.model.image_encoder.out_channels} + 1 channels, the model "
+                                   f"was built for {self._image_encoder_channels()}")
+            self.model.image_encoder.set_speed(channels_last=in_cfg.image_encoder_channels_last,
+                                               compile_stages=in_cfg.image_encoder_compile,
+                                               input_scale=in_cfg.image_encoder_input_scale)
+            if self.cfg.trainer.cudnn_benchmark:
+                torch.backends.cudnn.benchmark = True
+        elif in_cfg.image_source != "none":
+            raise ValueError(f"input.image_source must be none or convnext, got {in_cfg.image_source!r}")
         if self.cfg.trainer.grad_checkpoint:
             blocks = [m for m in self.model.backbone.modules() if isinstance(m, Block)]
             for block in blocks:
@@ -626,11 +851,233 @@ class Trainer:
             for t in itertools.chain(self.model.parameters(), self.model.buffers()):
                 self._broadcast(t)
 
+    def _utonia_cfg(self):
+        """kwargs of `UtoniaBackbone` from `backbone`, or None for LitePT."""
+        bb = self.cfg.get("backbone")
+        if bb is None or bb.name == "litept":
+            return None
+        if bb.name not in ("utonia", "utonia_small", "utonia_tiny"):
+            raise ValueError(f"backbone.name must be litept, utonia, utonia_small or utonia_tiny, got {bb.name!r}")
+        return dict(name=bb.name, repo=bb.repo, ckpt_dir=bb.ckpt_dir, coord_scale=bb.coord_scale,
+                    grid_size=bb.get("grid_size", 0.01),
+                    drop_path=bb.drop_path, out_channels=bb.out_channels, pretrained=bb.pretrained,
+                    verbose=self.is_main)
+
+    def _image_encoder_channels(self):
+        """Image-stream channels added by `input.image_source` (034): ConvNeXt features +
+        the 'no view' flag."""
+        if self.cfg.input.image_source == "convnext":
+            fullres = self._fullres_cfg()
+            return 3 + 96 + 192 + (fullres["ch"] if fullres else 0) + 1
+        return 0
+
+    def _debug_step(self):
+        """(038) `trainer.log_debug_grads`, every `log_debug_every` steps (and a log step, so they are printed)."""
+        every = max(1, self.cfg.trainer.get("log_debug_every", 50))
+        return (self.cfg.trainer.get("log_debug_grads", False) and self.step % every == 0
+                and self.step % self.cfg.trainer.log_train_steps == 0)
+
+    @torch.no_grad()
+    def _fullres_stats(self):
+        """(038) The full-resolution stem's gradient norm, gain and how much the image MLP's first layer
+        weighs each input level (mean L2 norm of its weight columns). {} without the stem."""
+        enc = getattr(self.model, "image_encoder", None)
+        stem = getattr(enc, "fullres", None) if enc is not None else None
+        if stem is None:
+            return {}
+
+        def gnorm(params):
+            g = [p.grad.float().norm() for p in params if p.grad is not None]
+            return torch.stack(g).norm().item() if g else 0.0
+
+        out = {"fullres/grad_norm": gnorm(stem.parameters()), "fullres/grad_convs": gnorm(stem.convs.parameters())}
+        if stem.point_norm is not None:
+            w, b = stem.point_norm.weight, stem.point_norm.bias
+            out.update({"fullres/grad_gain": gnorm([w, b]), "fullres/gain_abs_mean": w.abs().mean().item(),
+                        "fullres/gain_abs_max": w.abs().max().item(), "fullres/bias_abs_mean": b.abs().mean().item()})
+        mlp = getattr(self.model, "image_mlp", None)
+        if mlp is not None:
+            # image_feat = [point features | encoder: rgb 3 | stage1 96 | stage2 192 | stem C | no-view flag 1]:
+            # the encoder's channels are the last ones.
+            col = mlp[0].weight.float().norm(dim=0)
+            C = stem.out_channels
+            end = col.shape[0] - 1                      # the no-view flag is last
+            spans = {"stem": (end - C, end), "stage2": (end - C - 192, end - C),
+                     "stage1": (end - C - 288, end - C - 192), "rgb": (end - C - 291, end - C - 288)}
+            for k, (a, b) in spans.items():
+                out[f"fullres/mlp_col_{k}"] = col[a:b].mean().item()
+        return out
+
+    def _loss_term_grads(self, render, l1_term, ssim_term, perc_term):
+        """(038) Gradients of the weighted loss terms on `render` (autograd.grad: `.grad`s untouched, the
+        graph kept for the real backward): their norms and cosines."""
+        terms = {"l1": l1_term, "ssim": ssim_term}
+        if perc_term is not None:
+            terms["perceptual"] = perc_term
+        grads = {k: torch.autograd.grad(t, render, retain_graph=True)[0].float().flatten() for k, t in terms.items()}
+        out = {f"lossgrad/{k}": g.norm().item() for k, g in grads.items()}
+        tot = sum(grads.values())
+        out["lossgrad/total"] = tot.norm().item()
+        cos = lambda a, b: (a @ b / (a.norm() * b.norm()).clamp_min(1e-30)).item()
+        out["lossgrad/cos_l1_ssim"] = cos(grads["l1"], grads["ssim"])
+        if perc_term is not None:
+            out["lossgrad/cos_perc_l1ssim"] = cos(grads["perceptual"], grads["l1"] + grads["ssim"])
+            out["lossgrad/perc_share"] = (grads["perceptual"] @ tot / (tot @ tot).clamp_min(1e-30)).item()
+        return out
+
+    def _fullres_cfg(self):
+        """(038) `input.image_encoder_fullres*` -> FullResStem settings, or None when off."""
+        c = self.cfg.input
+        if not c.get("image_encoder_fullres", False):
+            return None
+        return dict(ch=c.image_encoder_fullres_ch, depth=c.image_encoder_fullres_depth,
+                    norm=c.get("image_encoder_fullres_norm", True))
+
+    def _set_image_encoder_frozen(self):
+        """`input.image_encoder_freeze_steps`: ConvNeXt without gradients before that step."""
+        enc = getattr(self.model, "image_encoder", None)
+        n = self.cfg.input.image_encoder_freeze_steps
+        every = self.cfg.input.get("image_encoder_every", 1)
+        if enc is None or (n <= 0 and every <= 1):
+            return
+        frozen = self.step < n or (every > 1 and self.step % every != 0)
+        if getattr(self, "_image_encoder_frozen", None) != frozen:
+            for p in enc.parameters():
+                p.requires_grad_(not frozen)
+            # The per-point LayerNorms (and the 038 full-resolution stem) are new: always trainable.
+            for p in enc.point_norms.parameters():
+                p.requires_grad_(True)
+            if hasattr(enc, "fullres"):
+                for p in enc.fullres.parameters():
+                    p.requires_grad_(True)
+            self._image_encoder_frozen = frozen
+            if self.is_main and (every <= 1 or self.step <= n):
+                print(f"[step {self.step}] ConvNeXt image encoder {'frozen' if frozen else 'trainable'}")
+
+    def _image_pkg(self, name):
+        """(JPEG blob memmap, offsets) of scene `name` (`input.image_pkg_dir`), cached."""
+        cache = self.__dict__.setdefault("_image_pkg_cache", {})
+        if name not in cache:
+            d = Path(self.cfg.input.image_pkg_dir.format(scene=name))
+            cache[name] = (np.load(d / "images_jpg.npy", mmap_mode="r"), np.load(d / "jpg_offsets.npy"))
+        return cache[name]
+
+    def _load_images(self):
+        """Whether the loader workers read the images (`data.image_source`)."""
+        source = self.cfg.data.image_source
+        if source not in ("png", "pkg"):
+            raise ValueError(f"data.image_source must be png or pkg, got {source!r}")
+        if source == "pkg" and not self.cfg.input.image_pkg_dir:
+            raise ValueError("data.image_source=pkg needs input.image_pkg_dir")
+        return source == "png"
+
+    def _batch_pixels(self, batch, scene):
+        """`batch`'s images on the GPU, [B, H, W, 3] in [0, 1]: the loaded ones, or
+        (`data.image_source=pkg`) the frames `image_index` of `scene`'s JPEG package,
+        decoded with nvjpeg."""
+        if "image" in batch:
+            return batch["image"].to(self.device, non_blocking=True) / 255.0
+        from torchvision.io import decode_jpeg
+        blob, off = self._image_pkg(scene.name)
+        data = [torch.from_numpy(np.array(blob[off[v]:off[v + 1]])) for v in batch["image_index"].tolist()]
+        imgs = torch.stack(decode_jpeg(data, device=self.device))       # [B, 3, H, W] uint8
+        if imgs.shape[1] != 3 or tuple(imgs.shape[2:]) != batch_hw(batch):
+            raise RuntimeError(f"{scene.name}: package frames {tuple(imgs.shape[1:])} != 3 x {batch_hw(batch)}")
+        return imgs.permute(0, 2, 3, 1).float() / 255.0
+
+    def _split_ref(self, feat):
+        """`input.image_source=convnext`: the DL3DV loader appends [ref view, ref u, ref v]
+        as the 3 last channels of `feat`. Returns (feat without them, ref [N, 3] fp32 or None)."""
+        if self.cfg.input.image_source != "convnext":
+            return feat, None
+        return feat[:, :-3], feat[:, -3:].float()
+
+    def _image_features(self, scene, ref, exclude=None, aug=None, generator=None, return_views=False):
+        """Per-point ConvNeXt features [N, 292] (291 + 'no view' flag) for the points with
+        reference info `ref` [N, 3] (view, u, v): the distinct reference views are read
+        from the scene's JPEG package, decoded on the GPU and encoded; points whose
+        reference view is in `exclude` (parser indices: the step's targets) get zeros +
+        flag 1. Also returns the number of views encoded."""
+        from torchvision.io import decode_jpeg
+        view = ref[:, 0].round().long()
+        views = torch.unique(view)
+        if exclude is not None and len(exclude):
+            views = views[~torch.isin(views, torch.as_tensor(exclude, device=views.device))]
+        blob, off = self._image_pkg(scene.name)
+        vlist = views.tolist()
+        data = [torch.from_numpy(np.array(blob[off[v]:off[v + 1]])) for v in vlist]
+        imgs = decode_jpeg(data, device=self.device) if data else []
+        # view -> slot (-1 = not encoded)
+        lut = torch.full((int(view.max().item()) + 1,), -1, dtype=torch.long, device=view.device)
+        lut[views] = torch.arange(len(views), device=view.device)
+        slot = lut[view]
+        uv = ref[:, 1:3]
+        info = None
+        if aug is not None and len(imgs):
+            # (037) Train only (the caller passes `aug`): every random draw happens here, before
+            # the encoder, so its gradient checkpoints recompute the same chunks in backward.
+            # Photometric / degradation only: the views keep their geometry, so the uv are unchanged.
+            from data.image_augment import augment_views, sample_views
+            orig = imgs
+            H, W = imgs[0].shape[1:]
+            vparams = sample_views(aug, len(imgs), H, W, generator=generator)
+            imgs = augment_views(imgs, aug, vparams, generator=generator)
+            info = dict(views=vlist, orig=orig, imgs=imgs, vparams=vparams, slot=slot, uv=uv)
+        with self._autocast():
+            f = self.model.image_encoder(imgs, slot, uv)
+        flag = (slot < 0).float()[:, None]
+        if return_views:
+            return torch.cat([f, flag], dim=1), len(vlist), info
+        return torch.cat([f, flag], dim=1), len(vlist)
+
+    def _sample_image_aug(self):
+        """(037) One global draw of `augment_image` for a training micro-batch (None = off)."""
+        cfg = self.cfg.get("augment_image")
+        if cfg is None or not cfg.enabled:
+            return None
+        from data.image_augment import sample_global
+        return sample_global(cfg)
+
+    def _tick(self, name):
+        """`trainer.time_sections`: add the wall time since the last tick to section `name`."""
+        if not self.cfg.trainer.time_sections:
+            return
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        now = time.perf_counter()
+        self._times[name] = self._times.get(name, 0.0) + now - self._t_last
+        self._t_last = now
+
+    def _set_encoder_frozen(self):
+        """`backbone.freeze_steps`: Utonia encoder without gradients before that step."""
+        bb = self.cfg.get("backbone")
+        every = 1 if bb is None else bb.get("update_every", 1)
+        if bb is None or bb.name == "litept" or (bb.freeze_steps <= 0 and every <= 1):
+            return
+        frozen = self.step < bb.freeze_steps or (every > 1 and self.step % every != 0)
+        if getattr(self, "_encoder_frozen", None) != frozen:
+            for p in self.model.backbone.encoder.parameters():
+                p.requires_grad_(not frozen)
+            self._encoder_frozen = frozen
+            if self.is_main and (every <= 1 or self.step <= bb.freeze_steps):
+                print(f"[step {self.step}] Utonia encoder {'frozen' if frozen else 'trainable'}")
+
     def build_optimizer(self):
         # The model's weights are the only trainable parameters; `means` are a
         # fixed input.
         opt_cfg = self.cfg.optimizer
-        if opt_cfg.name == "adamw":
+        if self.cfg.input.image_source != "none" and opt_cfg.name != "muon":
+            raise NotImplementedError("input.image_source=convnext: only optimizer.name=muon has its LR group")
+        if opt_cfg.name == "adamw" and self._utonia_cfg() is not None:
+            # Pretrained Utonia encoder at lr x backbone.lr_mult, the rest at lr.
+            enc = list(self.model.backbone.encoder.parameters())
+            enc_ids = {id(p) for p in enc}
+            rest = [p for p in self.model.parameters() if id(p) not in enc_ids]
+            max_lr = [opt_cfg.lr, opt_cfg.lr * self.cfg.backbone.lr_mult]
+            self.optimizer = torch.optim.AdamW(
+                [dict(params=rest, lr=max_lr[0]), dict(params=enc, lr=max_lr[1])], weight_decay=opt_cfg.weight_decay
+            )
+        elif opt_cfg.name == "adamw":
             self.optimizer = torch.optim.AdamW(
                 self.model.parameters(), lr=opt_cfg.lr, weight_decay=opt_cfg.weight_decay
             )
@@ -661,24 +1108,72 @@ class Trainer:
         orthogonalize their last two dims only), the feature MLP's first layer
         (input layer), the input -> head skip projection (reads the input) and
         the GS head (output layer, carries the init scale / opacity in its bias). Returns the optimizer and the per-group peak LRs.
-        Groups: [adamw, muon, muon qkv]."""
+        Groups: [adamw, muon, muon qkv] (+ with Utonia: [encoder adamw] and, with
+        backbone.encoder_optim=muon, [encoder muon, encoder muon qkv] at x lr_mult)."""
         from others.muon_optimizer import Muon
 
         model = self.model
         hidden = []  # (name, nn.Linear) whose weight goes to Muon
-        for name, m in model.backbone.named_modules():
-            if isinstance(m, nn.Linear):
-                hidden.append((f"backbone.{name}", m))
+        encoder = getattr(model.backbone, "encoder", None) if self._utonia_cfg() is not None else None
+        encoder_params = list(encoder.parameters()) if encoder is not None else []
+        enc_hidden = []  # Utonia encoder Linears for Muon (backbone.encoder_optim=muon)
+        if encoder is None:
+            for name, m in model.backbone.named_modules():
+                if isinstance(m, nn.Linear):
+                    hidden.append((f"backbone.{name}", m))
+        else:
+            enc_optim = self.cfg.backbone.encoder_optim
+            if enc_optim not in ("muon", "adamw"):
+                raise ValueError(f"backbone.encoder_optim must be muon or adamw, got {enc_optim!r}")
+            if enc_optim == "muon":
+                # Hidden Linears only: the stem (embedding.stem.linear) reads the 9 input channels.
+                enc_hidden = [(n, m) for n, m in encoder.named_modules()
+                              if isinstance(m, nn.Linear) and not n.startswith("embedding.")]
         if model.feature_mlp is not None:
             linears = [(f"feature_mlp.{n}", m) for n, m in model.feature_mlp.named_modules() if isinstance(m, nn.Linear)]
             hidden += linears[1:]
+        if model.image_mlp is not None:
+            linears = [(f"image_mlp.{n}", m) for n, m in model.image_mlp.named_modules() if isinstance(m, nn.Linear)]
+            hidden += linears[1:]
         if model.head_mlp is not None:
             hidden += [(f"head_mlp.{n}", m) for n, m in model.head_mlp.named_modules() if isinstance(m, nn.Linear)]
+        # (039) optimizer.muon_extend: Muon on every weight it can take (see OptimizerConfig).
+        extend = opt_cfg.get("muon_extend", False)
+        x_conv, x_enc_conv, x_cnx = [], [], []   # flattened-conv / Utonia conv / ConvNeXt Muon weights
+        if extend:
+            if encoder is not None:   # the hypercolumn projections (new, hidden)
+                hidden += [(f"backbone.{n}", m) for n, m in model.backbone.named_modules()
+                           if isinstance(m, nn.Linear) and not n.startswith("encoder.")]
+                for n, m in encoder.named_modules():
+                    w = getattr(m, "weight", None)
+                    if n.startswith("embedding.") or w is None or w.ndim != 5 or not hasattr(m, "kernel_size"):
+                        continue
+                    if tuple(w.shape) != (m.out_channels, *m.kernel_size, m.in_channels):
+                        raise ValueError(f"optimizer.muon_extend: sparse conv {n} has weight {tuple(w.shape)}, "
+                                         f"expected [out, k, k, k, in] (spconv FILTER_HWIO=False)")
+                    x_enc_conv.append(w)
+            if model.image_mlp is not None:
+                first = next(m for m in model.image_mlp.modules() if isinstance(m, nn.Linear))
+                hidden.append(("image_mlp.0", first))
+            img_enc_x = getattr(model, "image_encoder", None)
+            if img_enc_x is not None:
+                from models.image_encoder import ConvNeXtLayer
+                for n, m in img_enc_x.stages.named_modules():
+                    if isinstance(m, ConvNeXtLayer):
+                        x_cnx += [m.pointwise_conv1.weight, m.pointwise_conv2.weight]
+                for st in list(img_enc_x.stages)[1:]:   # stage >= 2: LN, conv 2x2 / 2 (hidden)
+                    x_cnx += [m.weight for m in st.downsample_layers if isinstance(m, nn.Conv2d)]
+                stem = getattr(img_enc_x, "fullres", None)
+                if stem is not None:   # its convs after the first (which reads the pixels)
+                    x_conv += [m.weight for m in list(stem.convs)[1:] if isinstance(m, nn.Conv2d)]
+        x_ids = {id(p) for p in x_conv + x_enc_conv + x_cnx}
         # Fused Q/K/V (`Linear(C, 3C)`): orthogonalize each C x C block on its own.
         qkv = [m.weight for n, m in hidden if n.endswith(".qkv")]
         muon = [m.weight for n, m in hidden if not n.endswith(".qkv")]
         muon_ids = {id(p) for p in qkv + muon}
-        adamw = [p for p in model.parameters() if id(p) not in muon_ids]
+        encoder_ids = {id(p) for p in encoder_params}
+        adamw = [p for p in model.parameters()
+                 if id(p) not in muon_ids and id(p) not in encoder_ids and id(p) not in x_ids]
 
         muon_lr = opt_cfg.muon_lr if opt_cfg.muon_lr is not None else opt_cfg.lr
         muon_group = dict(
@@ -689,11 +1184,91 @@ class Trainer:
             polar_express_steps=opt_cfg.muon_polar_steps,
             update_scale=opt_cfg.muon_update_scale,
         )
+        img_enc = getattr(model, "image_encoder", None)
+        img_params = list(img_enc.stages.parameters()) if img_enc is not None else []
+        img_ids = {id(p) for p in img_params}
+        adamw = [p for p in adamw if id(p) not in img_ids]
+        img_params = [p for p in img_params if id(p) not in x_ids]   # (039) minus ConvNeXt's Muon weights
+        # (036) Split GS head: one AdamW group per output type at lr x head_lr_mult.
+        head_groups, head_mult = [], dict(opt_cfg.head_lr_mult)
+        if head_mult and model.heads is None:
+            raise ValueError("optimizer.head_lr_mult needs head.split=true")
+        if model.heads is not None:
+            named = dict(model.heads.items())
+            if model.offset_head is not None:
+                named["offsets"] = model.offset_head
+            unknown = set(head_mult) - set(named)
+            if unknown:
+                raise ValueError(f"optimizer.head_lr_mult: unknown groups {sorted(unknown)} (have {sorted(named)})")
+            for name, module in named.items():
+                lr_g = opt_cfg.lr * float(head_mult.get(name, 1.0))
+                head_groups.append((lr_g, dict(params=list(module.parameters()), use_muon=False, lr=lr_g,
+                                               weight_decay=opt_cfg.weight_decay, tag=f"head_{name}")))
+            head_ids = {id(p) for _, g in head_groups for p in g["params"]}
+            adamw = [p for p in adamw if id(p) not in head_ids]
+        # (036) Fusion MLPs (head_mlp, image_mlp): their weight matrices with their own weight decay.
+        fusion_groups, fusion_wd = [], opt_cfg.fusion_weight_decay
+        if fusion_wd is not None:
+            fusion = {id(m.weight) for mlp in (model.head_mlp, model.image_mlp) if mlp is not None
+                      for m in mlp.modules() if isinstance(m, nn.Linear)}
+            f_muon, muon = [p for p in muon if id(p) in fusion], [p for p in muon if id(p) not in fusion]
+            f_adamw, adamw = [p for p in adamw if id(p) in fusion], [p for p in adamw if id(p) not in fusion]
+            if f_adamw:
+                fusion_groups.append((opt_cfg.lr, dict(params=f_adamw, use_muon=False, lr=opt_cfg.lr,
+                                                       weight_decay=fusion_wd, tag="fusion_adamw")))
+            if f_muon:
+                fusion_groups.append((muon_lr, dict(params=f_muon, **{**muon_group, "weight_decay": fusion_wd},
+                                                    tag="fusion_muon")))
         groups = [
-            dict(params=adamw, use_muon=False, lr=opt_cfg.lr, weight_decay=opt_cfg.weight_decay),
-            dict(params=muon, **muon_group),
-            dict(params=qkv, muon_chunks=3, **muon_group),
+            dict(params=adamw, use_muon=False, lr=opt_cfg.lr, weight_decay=opt_cfg.weight_decay, tag="adamw"),
+            dict(params=muon, **muon_group, tag="muon"),
+            dict(params=qkv, muon_chunks=3, **muon_group, tag="muon_qkv"),
         ]
+        max_lrs = [opt_cfg.lr, muon_lr, muon_lr]
+        if x_conv:   # (039) new hidden convs (full-resolution stem), flattened
+            groups.append(dict(params=x_conv, **muon_group, muon_flatten=True, tag="muon_conv"))
+            max_lrs.append(muon_lr)
+        for lr_g, g in head_groups + fusion_groups:
+            groups.append(g)
+            max_lrs.append(lr_g)
+        if self.is_main and (head_groups or fusion_groups):
+            print("Optimizer groups (036): " + ", ".join(
+                f"{g['tag']} {sum(p.numel() for p in g['params'])} params lr {lr_g:g} wd {g['weight_decay']:g}"
+                for lr_g, g in head_groups + fusion_groups))
+        if encoder_params:
+            # Pretrained Utonia encoder at backbone.lr_mult x the normal LRs.
+            mult = self.cfg.backbone.lr_mult
+            enc_qkv = [m.weight for n, m in enc_hidden if n.endswith(".qkv")]
+            enc_muon = [m.weight for n, m in enc_hidden if not n.endswith(".qkv")]
+            enc_muon_ids = {id(p) for p in enc_qkv + enc_muon}
+            enc_adamw = [p for p in encoder_params if id(p) not in enc_muon_ids and id(p) not in x_ids]
+            enc_lr = opt_cfg.lr * mult
+            groups.append(dict(params=enc_adamw, use_muon=False, lr=enc_lr, weight_decay=opt_cfg.weight_decay,
+                               tag="encoder_adamw"))
+            max_lrs.append(enc_lr)
+            if enc_hidden:
+                enc_muon_group = {**muon_group, "lr": muon_lr * mult}
+                groups.append(dict(params=enc_muon, **enc_muon_group, tag="encoder_muon"))
+                groups.append(dict(params=enc_qkv, muon_chunks=3, **enc_muon_group, tag="encoder_muon_qkv"))
+                max_lrs += [muon_lr * mult, muon_lr * mult]
+            if x_enc_conv:   # (039) Utonia's sparse-conv kernels, flattened [out, k^3 * in]
+                groups.append(dict(params=x_enc_conv, **{**muon_group, "lr": muon_lr * mult}, muon_flatten=True,
+                                   tag="encoder_conv_muon"))
+                max_lrs.append(muon_lr * mult)
+        if img_params:
+            # Pretrained ConvNeXt (input.image_source=convnext): AdamW at lr x image_encoder_lr_mult.
+            img_lr = opt_cfg.lr * self.cfg.input.image_encoder_lr_mult
+            groups.append(dict(params=img_params, use_muon=False, lr=img_lr, weight_decay=opt_cfg.weight_decay,
+                               tag="convnext"))
+            max_lrs.append(img_lr)
+            if x_cnx:   # (039) ConvNeXt's pointwise Linears + downsampling conv at muon_lr x image_encoder_lr_mult
+                cnx_lr = muon_lr * self.cfg.input.image_encoder_lr_mult
+                groups.append(dict(params=x_cnx, **{**muon_group, "lr": cnx_lr}, muon_flatten=True,
+                                   tag="convnext_muon"))
+                max_lrs.append(cnx_lr)
+            if self.is_main:
+                print(f"ConvNeXt image encoder: AdamW {len(img_params)} tensors, "
+                      f"{sum(p.numel() for p in img_params) / 1e6:.2f}M params, lr {img_lr:g}")
         optimizer = Muon(groups, adamw_betas=(0.9, 0.999), adamw_eps=1e-8)
         optimizer.set_parameter_names(model.named_parameters())
         if self.is_main:
@@ -703,7 +1278,19 @@ class Trainer:
                 f"{count(muon + qkv) / 1e6:.2f}M params, lr {muon_lr:g}, update_scale {opt_cfg.muon_update_scale}; "
                 f"AdamW: {len(adamw)} tensors, {count(adamw) / 1e6:.2f}M params, lr {opt_cfg.lr:g}"
             )
-        return optimizer, [opt_cfg.lr, muon_lr, muon_lr]
+        if self.is_main and extend:
+            count = lambda ps: sum(p.numel() for p in ps)
+            print(f"(039) muon_extend: + Utonia convs {len(x_enc_conv)} ({count(x_enc_conv) / 1e6:.2f}M), "
+                  f"ConvNeXt {len(x_cnx)} ({count(x_cnx) / 1e6:.2f}M), stem convs {len(x_conv)} "
+                  f"({count(x_conv) / 1e3:.1f}k), hypercolumn + image MLP input in the Muon lists")
+        if self.is_main and encoder_params:
+            count = lambda ps: sum(p.numel() for p in ps)
+            msg = f"Utonia encoder: AdamW {len(enc_adamw)} tensors, {count(enc_adamw) / 1e6:.2f}M params, lr {enc_lr:g}"
+            if enc_hidden:
+                msg += (f"; Muon {len(enc_muon) + len(enc_qkv)} matrices ({len(enc_qkv)} fused qkv), "
+                        f"{count(enc_muon + enc_qkv) / 1e6:.2f}M params, lr {muon_lr * mult:g}")
+            print(msg)
+        return optimizer, max_lrs
 
     def build_dataloaders(self):
         data_cfg = self.cfg.data
@@ -727,7 +1314,8 @@ class Trainer:
                 collate_fn=_collate_camera_batch,
                 batch_sampler=_RandomSceneBatchSampler(
                     [len(scene.train_dataset) for scene in self.scenes], data_cfg.train_batch_size,
-                    positions=self._view_positions(),
+                    positions=self._view_positions(), clusters=self._view_clusters(),
+                    per_cluster=self.cfg.data.train_views_per_cluster,
                 ),
                 num_workers=data_cfg.train_num_workers,
                 pin_memory=data_cfg.train_pin_memory,
@@ -753,17 +1341,23 @@ class Trainer:
         )
 
     def _build_scene(self, name, parser_cfg):
+        if self.cfg.head.scale_ref != "none" or self.cfg.input.scale_ref_feature:
+            raise NotImplementedError("head.scale_ref / input.scale_ref_feature are implemented for the DL3DV trainer only")
+        if self.cfg.input.backbone_input != "default":
+            raise NotImplementedError("input.backbone_input=utonia is implemented for the DL3DV trainer only")
         data_cfg = self.cfg.data
         parser = Parser(parser_cfg)
         train_dataset = Dataset(parser, DatasetConfig(
             split="train",
             patch_size=data_cfg.train_patch_size,
             load_depths=data_cfg.train_load_depths,
+            load_images=self._load_images(),
         ))
         eval_dataset = Dataset(parser, DatasetConfig(
             split="val",
             patch_size=data_cfg.eval_patch_size,
             load_depths=data_cfg.eval_load_depths,
+            load_images=self._load_images(),
         ))
         eval_loader = DataLoader(
             eval_dataset,
@@ -784,6 +1378,8 @@ class Trainer:
             raise ValueError(f"input.pos_radius must be percentile or sigma, got {self.cfg.input.pos_radius!r}")
         if self.cfg.input.sky and self.cfg.input.source != "edgs":
             raise ValueError("input.sky needs input.source=edgs")
+        if self.cfg.head.sky_sh0_only and not self.cfg.input.sky:
+            raise ValueError("head.sky_sh0_only needs input.sky")
         if self.cfg.input.source == "edgs":
             edgs_dir = self.cfg.input.edgs_dir.format(scene=name)
             input_cfg = self.cfg.input
@@ -902,6 +1498,7 @@ class Trainer:
                 # Unless the loader workers already attached them (DL3DV, `dl3dv.points_in_workers`).
                 if "means" not in batch:
                     batch["means"], batch["feat"], batch["pos_radius"], batch["cull_keep_frac"] = self._train_points(scene, batch)
+                batch["utonia_scale"] = getattr(scene, "utonia_scale", 1.0)
                 batches.append(batch)
             start = time.perf_counter()
             metrics = self.train_step(batches)
@@ -937,11 +1534,24 @@ class Trainer:
         """Camera centers of every scene's training views for the kNN view
         sampler, or None with `data.train_view_sampling="random"`."""
         mode = self.cfg.data.train_view_sampling
-        if mode not in ("random", "knn"):
-            raise ValueError(f"data.train_view_sampling must be random or knn, got {mode!r}")
-        if mode == "random":
+        if mode not in ("random", "knn", "cluster"):
+            raise ValueError(f"data.train_view_sampling must be random, knn or cluster, got {mode!r}")
+        if mode != "knn":
             return None
         return [s.parser.camtoworlds[s.train_dataset.indices][:, :3, 3] for s in self.scenes]
+
+    def _view_clusters(self):
+        """Per scene, its training views clustered by viewpoint (`view_clusters`) for
+        `data.train_view_sampling="cluster"`, else None. Indices into train_dataset."""
+        if self.cfg.data.train_view_sampling != "cluster":
+            return None
+        per = max(1, int(self.cfg.data.train_views_per_cluster))
+        k = math.ceil(self.cfg.data.train_batch_size / per)
+        out = [view_clusters(s.parser.camtoworlds[s.train_dataset.indices], k) for s in self.scenes]
+        sizes = [len(c) for cl in out for c in cl]
+        print(f"view clusters: {k} per scene x {per} views; cluster size median {int(np.median(sizes))}, "
+              f"min {min(sizes)}, max {max(sizes)}")
+        return out
 
     def _autocast(self):
         """`torch.autocast` for the model's forward with `trainer.amp="bf16"`."""
@@ -978,7 +1588,7 @@ class Trainer:
         """`frustum_mask` with `batch`'s views. Scene frame (before
         augmentation, which moves points and cameras together and so keeps
         visibility)."""
-        height, width = batch["image"].shape[1:3]
+        height, width = batch_hw(batch)
         return frustum_mask(means, batch["camtoworld"], batch["K"], height, width,
                             self.cfg.trainer.cull_margin, self.cfg.trainer.near_plane)
 
@@ -997,6 +1607,9 @@ class Trainer:
         all of them, i.e. the same gradient as one big batch of all their views
         and scenes, at one micro-batch's peak memory."""
         torch.cuda.reset_peak_memory_stats(self.device)
+        self._times, self._t_last = {}, time.perf_counter()
+        self._set_encoder_frozen()
+        self._set_image_encoder_frozen()
         self.optimizer.zero_grad(set_to_none=True)
         weight = 1.0 / len(batches)
         parts = [self._forward_backward(batch, weight, log_image=j == 0) for j, batch in enumerate(batches)]
@@ -1011,7 +1624,18 @@ class Trainer:
             self._all_reduce_grads()
             # Batch means over all ranks, for logging.
             l1_sum, ssim_sum, mse_sum, loss_sum = self._all_reduce_mean([l1_sum, ssim_sum, mse_sum, loss_sum])
-        if self.cfg.optimizer.grad_clip > 0:
+            self._tick("all_reduce")
+        debug = self._fullres_stats() if self._debug_step() else {}
+        group_norms = {}
+        if self.cfg.optimizer.grad_clip > 0 and self.cfg.optimizer.grad_clip_per_group:
+            # (036) Each optimizer group clipped on its own; `grad_norm` = the global norm before clipping.
+            for i, group in enumerate(self.optimizer.param_groups):
+                params = [p for p in group["params"] if p.grad is not None]
+                if params:
+                    group_norms[group.get("tag", f"group{i}")] = torch.nn.utils.clip_grad_norm_(
+                        params, self.cfg.optimizer.grad_clip).item()
+            grad_norm = math.sqrt(sum(v * v for v in group_norms.values()))
+        elif self.cfg.optimizer.grad_clip > 0:
             grad_norm = torch.nn.utils.clip_grad_norm_(
                 self.model.parameters(), self.cfg.optimizer.grad_clip
             ).item()
@@ -1020,11 +1644,14 @@ class Trainer:
         lr = self.scheduler.get_last_lr()[0]
         self.optimizer.step()
         self.scheduler.step()
+        self._tick("optim")
 
         metrics = {
+            **{f"t_{k}": v for k, v in self._times.items()},
             "loss": loss_sum,
             "l1": l1_sum,
             "ssim": ssim_sum,
+            **({"perceptual": mean("perceptual")} if self.cfg.trainer.perceptual_lambda > 0.0 else {}),
             "psnr": -10.0 * math.log10(mse_sum),
             "lr": lr,
             "grad_norm": grad_norm,
@@ -1042,7 +1669,15 @@ class Trainer:
             # Input points per forward, and the fraction frustum culling kept.
             "num_points": mean("num_points"),
             "cull_keep_frac": mean("cull_keep_frac"),
+            **({"num_ref_views": mean("num_ref_views")} if "num_ref_views" in parts[0] else {}),
             **({k: mean(k) for k in ("offset_abs_mean", "offset_sat_frac")} if "offset_abs_mean" in parts[0] else {}),
+            # (036) Split head: per-group gradient norms (weights; into the shared features),
+            # shN's cap factor and size, the per-point offset bound.
+            **{f"gradnorm/{k}": v for k, v in group_norms.items()},
+            # (038) debug monitors (trainer.log_debug_grads): stem gradient / gain, loss-term gradients.
+            **debug,
+            **{k: v for k, v in parts[0].items() if k.startswith("lossgrad/")},
+            **{k: mean(k) for k in parts[0] if k.startswith(("trunk_grad/", "shn_", "offset_bound_", "utonia_"))},
             **({k: mean(k) for k in ("pos_radius", "pe_proj_norm") if k in parts[0]}),
             # Sky points (`input.sky`): count per forward, their mean opacity / scale.
             **({k: mean(k) for k in ("num_sky", "sky_opacity_mean", "sky_scale_mean") if all(k in p for p in parts)}),
@@ -1071,10 +1706,20 @@ class Trainer:
         coord = batch["means"].to(self.device, non_blocking=True)
         # fp16 when the DL3DV loader workers attached them: upcast on the GPU.
         feat = batch["feat"].to(self.device, non_blocking=True).float()
+        feat, ref = self._split_ref(feat)
+        feat, log_scale_ref = self._split_scale_ref(feat)
+        feat, normals = self._split_normals(feat)
+        # (037) Image augmentation: one global colour draw per micro-batch, applied identically
+        # to the point RGB (P), the reference views (I, + per-view degradations) and the targets (T).
+        img_aug = self._sample_image_aug()
+        if img_aug is not None and self.direct_channels == 3:
+            from data.image_augment import apply_color
+            feat = torch.cat([apply_color(feat[:, :3], img_aug), feat[:, 3:]], dim=1)
+        scene_coord = coord
         camtoworlds = batch["camtoworld"].to(self.device, non_blocking=True)  # [B, 4, 4]
         # Random similarity transform of points + cameras (identity if
         # `augment.enabled` is False); renders are unchanged, so the targets are.
-        coord, camtoworlds, grid_coord, aug_scale = augment(
+        coord, camtoworlds, grid_coord, aug_scale, aug_rot = augment_with_rotation(
             self.cfg.augment, coord, camtoworlds, self.cfg.trainer.point_grid_size
         )
         # With frustum culling: the PE radius of the whole (augmented) cloud.
@@ -1090,12 +1735,35 @@ class Trainer:
         )
         if grid_coord is not None:
             point["grid_coord"] = grid_coord
+        feat_in = feat
+        if log_scale_ref is not None:
+            # Distances scale with the augmentation's similarity transform.
+            log_scale_ref = log_scale_ref + math.log(aug_scale)
+            point["log_scale_ref"] = log_scale_ref
+            if self.cfg.input.scale_ref_feature:
+                # With Utonia the extra channel lands in the image stream ([... | ref | sky]).
+                feat_in = point["feat"] = self._scale_ref_input(feat, log_scale_ref)
+        self._utonia_input(point, coord, feat_in, normals, aug_rot, batch.get("utonia_scale", 1.0))
+        offset_bound = None
+        if self.cfg.head.offset_bound_frac > 0:
+            # Scene-frame distances (before augmentation) x the augmentation scale.
+            offset_bound = self._offset_bound(self.scenes[int(batch["scene"][0])], scene_coord, ref, feat, aug_scale)
+            point["offset_bound"] = offset_bound
+        self._tick("prep")
+        num_ref_views = None
+        if ref is not None:
+            scene = self.scenes[int(batch["scene"][0])]
+            targets = np.asarray(scene.train_dataset.indices)[batch["image_id"].numpy()]
+            img, num_ref_views = self._image_features(scene, ref, exclude=targets, aug=img_aug)
+            point["image_feat"] = torch.cat([point["image_feat"], img.to(point["image_feat"].dtype)], dim=1)
 
         # Predict raw GS params for every Gaussian once, with activations as in
         # `simple_trainer.py`'s `rasterize_splats`.
+        self._tick("image_enc")
         with self._autocast():
             splats = self.model(point, pos_radius=pos_radius)
-        splats = {k: v.float() for k, v in splats.items()}
+        splats = self._sky_sh0_only({k: v.float() for k, v in splats.items()}, feat)
+        self._tick("model_fwd")
         # Render/backprop one view at a time into a detached copy of the
         # predictions, then push the accumulated gradient through the model in a
         # single backward: same gradients as rendering the whole batch at once,
@@ -1109,7 +1777,17 @@ class Trainer:
         means = coord + leaves["offsets"] if "offsets" in leaves else coord
 
         Ks = batch["K"].to(self.device, non_blocking=True)                    # [B, 3, 3]
-        pixels = batch["image"].to(self.device, non_blocking=True) / 255.0    # [B, H, W, 3]
+        pixel_scene = self.scenes[int(batch["scene"][0])] if "scene" in batch else self.scenes[0]
+        pixels = self._batch_pixels(batch, pixel_scene)                       # [B, H, W, 3]
+        if img_aug is not None:
+            from data.image_augment import apply_color
+            pixels = apply_color(pixels, img_aug)                              # (037) T: same colour draw
+        if self.step < self.cfg.trainer.low_res_until and self.cfg.trainer.low_res_factor > 1:
+            # Low-resolution phase: area-averaged targets, intrinsics scaled with them.
+            f = self.cfg.trainer.low_res_factor
+            pixels = F.avg_pool2d(pixels.permute(0, 3, 1, 2), f).permute(0, 2, 3, 1).contiguous()
+            Ks = Ks.clone()
+            Ks[:, :2] /= f
         num_views, height, width = pixels.shape[:3]
         sh_degree = min(self.step // self.cfg.trainer.sh_degree_interval, self.cfg.head.sh_degree)
         ssim_lambda = self.cfg.trainer.ssim_lambda
@@ -1136,16 +1814,24 @@ class Trainer:
             reg.backward(retain_graph=True)
 
         loss_sum = reg.item()
-        l1_sum = ssim_sum = mse_sum = alpha_sum = 0.0
-        for i in range(num_views):
+        l1_sum = ssim_sum = mse_sum = alpha_sum = perc_sum = 0.0
+        lossgrad = {}
+        perceptual_lambda = self.cfg.trainer.perceptual_lambda
+        if perceptual_lambda > 0.0 and getattr(self, "perceptual", None) is None:
+            from models.perceptual_loss import PerceptualLoss
+            self.perceptual = PerceptualLoss(self.cfg.trainer.perceptual_weights).to(self.device)
+        per_call = max(1, self.cfg.trainer.render_views_per_call)
+        for i in range(0, num_views, per_call):
+            i1 = min(num_views, i + per_call)
+            n = i1 - i   # views in this call; every term below is their mean, weighted n / num_views
             render, alpha, _ = rasterization(
                 means=means,
                 quats=leaves["quats"],  # normalized inside `rasterization`
                 scales=scales,
                 opacities=opacities,
                 colors=colors,
-                viewmats=torch.linalg.inv(camtoworlds[i : i + 1]),
-                Ks=Ks[i : i + 1],
+                viewmats=torch.linalg.inv(camtoworlds[i:i1]),
+                Ks=Ks[i:i1],
                 width=width,
                 height=height,
                 sh_degree=sh_degree,
@@ -1155,35 +1841,53 @@ class Trainer:
             # Rendered over black; composite over a random color (per view, as
             # `simple_trainer.py` does for `random_bkgd`, or per pixel).
             if self.cfg.trainer.random_bkgd:
-                bkgd_shape = (1, 3) if self.cfg.trainer.random_bkgd_mode == "color" else (1, height, width, 3)
+                bkgd_shape = (n, 1, 1, 3) if self.cfg.trainer.random_bkgd_mode == "color" else (n, height, width, 3)
                 render = render + torch.rand(bkgd_shape, device=self.device) * (1.0 - alpha)
-            alpha_sum += alpha.detach().mean().item() / num_views
-            gt = pixels[i : i + 1]
+            alpha_sum += alpha.detach().mean().item() * n / num_views
+            gt = pixels[i:i1]
             l1loss = F.l1_loss(render, gt)
             ssimloss = 1.0 - fused_ssim(
                 render.permute(0, 3, 1, 2), gt.permute(0, 3, 1, 2), padding="valid"
             )
-            loss = (l1loss * (1.0 - ssim_lambda) + ssimloss * ssim_lambda) / num_views
+            loss = l1loss * (1.0 - ssim_lambda) + ssimloss * ssim_lambda
+            if perceptual_lambda > 0.0:
+                percloss = self.perceptual(
+                    render.permute(0, 3, 1, 2), gt.permute(0, 3, 1, 2),
+                    half_res=self.cfg.trainer.perceptual_half_res,
+                    bf16=self.cfg.trainer.get("perceptual_bf16", False),
+                )
+                loss = loss + perceptual_lambda * percloss
+                perc_sum += percloss.item() * n / num_views
+            if i == 0 and log_image and self._debug_step():
+                lossgrad = self._loss_term_grads(render, l1loss * (1.0 - ssim_lambda), ssimloss * ssim_lambda,
+                                                 perceptual_lambda * percloss if perceptual_lambda > 0.0 else None)
+            loss = loss * n / num_views
             # Keep the activation graph (exp/sigmoid/cat) alive across views.
-            loss.backward(retain_graph=i < num_views - 1)
+            loss.backward(retain_graph=i1 < num_views)
 
             loss_sum += loss.item()
-            l1_sum += l1loss.item() / num_views
-            ssim_sum += (1.0 - ssimloss.item()) / num_views
-            mse_sum += F.mse_loss(render.detach(), gt).item() / num_views
-            if i == image_view:
-                image = torch.cat([gt[0], render[0].detach().clamp(0.0, 1.0)], dim=1)  # [H, 2W, 3]
+            l1_sum += l1loss.item() * n / num_views
+            ssim_sum += (1.0 - ssimloss.item()) * n / num_views
+            mse_sum += F.mse_loss(render.detach(), gt).item() * n / num_views
+            if i <= image_view < i1:
+                j = image_view - i
+                image = torch.cat([gt[j], render[j].detach().clamp(0.0, 1.0)], dim=1)  # [H, 2W, 3]
                 image = (image * 255.0).byte().cpu().numpy()
 
+        self._tick("render_loss")
+        split_stats = self._split_head_prepare(leaves, feat)
         # Accumulates into `.grad` (zeroed once per update in `train_step`).
         torch.autograd.backward(
             list(splats.values()), [leaves[k].grad * weight for k in splats]
         )
+        self._tick("model_bwd")
+        split_stats.update(self._split_head_stats(weight))
         return {
             "loss": loss_sum,
             "l1": l1_sum,
             "ssim": ssim_sum,
             "mse": mse_sum,
+            "perceptual": perc_sum,
             "reg": reg.item(),
             "sh_degree": sh_degree,
             "scale_mean": scales.detach().mean().item(),
@@ -1195,11 +1899,140 @@ class Trainer:
             "alpha_mean": alpha_sum,
             "num_points": coord.shape[0],
             "cull_keep_frac": batch.get("cull_keep_frac", 1.0),
+            **({"num_ref_views": num_ref_views} if num_ref_views is not None else {}),
             **(self._sky_stats(feat, opacities, scales) if self.cfg.input.sky else {}),
-            **self._offset_stats(splats),
+            **self._offset_stats(splats, offset_bound),
+            **split_stats,
             **self._pos_stats(),
+            **lossgrad,
             "image": image,
         }
+
+    def _offset_bound(self, scene, coord, ref, feat, scale=1.0):
+        """`head.offset_bound_frac` (036): each point's offset bound [N] = max(max_offset,
+        frac x distance to its reference camera) x `scale`; sky points (and points
+        without reference info) keep max_offset. `coord` in the scene frame (the
+        parser's cameras), `ref` [N, 3] = (reference view, u, v), `feat`'s last
+        channel = the sky flag."""
+        head = self.cfg.head
+        if ref is None:
+            raise ValueError("head.offset_bound_frac needs the points' reference views (input.image_source=convnext)")
+        cache = self.__dict__.setdefault("_cam_centers", {})
+        if scene.name not in cache:
+            cache[scene.name] = torch.as_tensor(scene.parser.camtoworlds[:, :3, 3], dtype=torch.float32, device=self.device)
+        centers = cache[scene.name]
+        view = ref[:, 0].round().long().clamp(0, len(centers) - 1)
+        dist = (coord.float() - centers[view]).norm(dim=1)
+        bound = (head.offset_bound_frac * dist).clamp_min(head.max_offset)
+        if self.cfg.input.sky:
+            bound = torch.where(feat[:, -1] > 0.5, torch.full_like(bound, head.max_offset), bound)
+        return bound * float(scale)
+
+    def _split_head_prepare(self, leaves, feat):
+        """Before the model's backward (`head.split`): reset the gradient taps and, with
+        `head.shn_trunk_cap`, set shN's factor so that its gradient into the shared
+        features is at most sh0's. Both norms are exact and cheap: for a Linear head,
+        ||G W||_F^2 = sum((G^T G) * (W W^T)) with G = dL/d output, W = its weight."""
+        model = self.model
+        if model.heads is None:
+            return {}
+        model.trunk_grad_sq = {}
+        model.record_trunk_grad = True
+        model.trunk_grad_scale = {}
+        if not self.cfg.head.shn_trunk_cap:
+            return {}
+
+        def trunk_norm(name):
+            g = leaves[name].grad
+            if g is None:
+                return 0.0
+            g = g.reshape(len(g), -1).float()
+            if name == "shN" and self.cfg.head.sky_sh0_only:
+                # Sky rows' shN is zeroed after the head: no gradient reaches it.
+                g = g.masked_fill((feat[:, -1] > 0.5)[:, None], 0.0)
+            w = model.heads[name].weight.detach().float()
+            return math.sqrt(max(0.0, float(((g.T @ g) * (w @ w.T)).sum())))
+
+        n0, nN = trunk_norm("sh0"), trunk_norm("shN")
+        factor = min(1.0, n0 / nN) if nN > 0 else 1.0
+        model.trunk_grad_scale = {"shN": factor}
+        return {"shn_trunk_scale": factor}
+
+    def _split_head_stats(self, weight):
+        """After the model's backward (`head.split`): each output group's gradient norm
+        into the shared features (before shN's cap; per micro-batch, unweighted)."""
+        model = self.model
+        if model.heads is None:
+            return {}
+        model.record_trunk_grad = False
+        stats = {f"trunk_grad/{k}": math.sqrt(v) / weight for k, v in model.trunk_grad_sq.items()}
+        if getattr(model.backbone, "last_num_voxels", None) is not None:
+            stats["utonia_voxels"] = float(model.backbone.last_num_voxels)
+        with torch.no_grad():
+            stats["shn_weight_norm"] = model.heads["shN"].weight.norm().item()
+        return stats
+
+    def _split_scale_ref(self, feat):
+        """With `head.scale_ref="knn"` the DL3DV loader appends each point's log
+        reference scale as an extra last channel of `feat` (after the sky flag),
+        so it follows the points through sampling / culling / gathering. Returns
+        (feat without it, log reference scale fp32 or None)."""
+        if self.cfg.head.scale_ref == "none":
+            return feat, None
+        return feat[:, :-1], feat[:, -1].float()
+
+    def _split_normals(self, feat):
+        """With `input.backbone_input=utonia` and `input.normals=pca` the DL3DV loader
+        appends each point's unit normal (training frame) as 3 extra channels after
+        the sky flag (before the scale-ref column, split off first). Returns (feat
+        without them, normals [N, 3] fp32 or None)."""
+        if self.cfg.input.backbone_input != "utonia" or self.cfg.input.normals != "pca":
+            return feat, None
+        return feat[:, :-3], feat[:, -3:].float()
+
+    def _utonia_input(self, point, coord, feat, normals, rot, scale=1.0):
+        """`input.backbone_input=utonia`: set `point.feat` = [xyz | rgb | normal] and
+        `point["image_feat"]` = the image features + sky flag (`feat` without rgb).
+        xyz = `coord` shifted so the forward's scene points (sky excluded) span
+        x / y symmetrically about 0 (1st / 99th percentiles) with the 1st z
+        percentile at 0 (Utonia's CenterShift, robust). Normals are rotated by the
+        augmentation's `rot` (None = identity); zeros with `input.normals=zeros`.
+        xyz is then multiplied by the scene's `scale` (`backbone.coord_scale_mode`).
+        No-op otherwise."""
+        if self.cfg.input.backbone_input != "utonia":
+            return
+        scene_rows = feat[:, -1] < 0.5 if self.cfg.input.sky else torch.ones_like(feat[:, 0], dtype=torch.bool)
+        pts = coord[scene_rows]
+        # Strided subsample for the percentiles (torch.quantile's input limit; deterministic).
+        pts = pts[:: max(1, len(pts) // 500_000)].float()
+        q = torch.quantile(pts, torch.tensor([0.01, 0.99], device=pts.device), dim=0)   # [2, 3]
+        shift = torch.stack([(q[0, 0] + q[1, 0]) / 2, (q[0, 1] + q[1, 1]) / 2, q[0, 2]])
+        xyz = (coord - shift.to(coord.dtype)) * float(scale)
+        if normals is None:
+            normal = torch.zeros_like(xyz)
+        else:
+            normal = normals.to(coord.dtype)
+            if rot is not None:
+                normal = normal @ rot.T
+        rgb = feat[:, :3]
+        point.feat = torch.cat([xyz.to(feat.dtype), rgb, normal.to(feat.dtype)], dim=1)
+        point["image_feat"] = feat[:, 3:]
+
+    def _scale_ref_input(self, feat, log_scale_ref):
+        """`input.scale_ref_feature`: `feat` with log(s_ref / point_grid_size) as
+        one more channel, before the sky flag (kept last) when `input.sky`."""
+        ref = (log_scale_ref - math.log(self.cfg.trainer.point_grid_size))[:, None].to(feat.dtype)
+        if self.cfg.input.sky:
+            return torch.cat([feat[:, :-1], ref, feat[:, -1:]], dim=1)
+        return torch.cat([feat, ref], dim=1)
+
+    def _sky_sh0_only(self, splats, feat):
+        """With `head.sky_sh0_only`: `splats` with the sky rows' `shN` zeroed (sky
+        flag = last input channel), which also stops their gradient. No-op otherwise."""
+        if not self.cfg.head.sky_sh0_only:
+            return splats
+        sky = feat[:, -1] > 0.5
+        return {**splats, "shN": splats["shN"].masked_fill(sky[:, None, None], 0.0)}
 
     def _sky_stats(self, feat, opacities, scales):
         """Sky points in this forward (flag = last input channel) and their mean
@@ -1211,15 +2044,25 @@ class Trainer:
             stats["sky_scale_mean"] = scales.detach()[sky].mean().item()
         return stats
 
-    def _offset_stats(self, splats):
-        """Mean |offset| and the fraction of offset components near the
-        `max_offset` bound (saturated tanh: the bound may be too tight)."""
+    def _offset_stats(self, splats, bound=None):
+        """Mean |offset| and the fraction of offset components near the bound
+        (saturated tanh: the bound may be too tight): `max_offset`, or each
+        point's own `bound` [N] (`head.offset_bound_frac`), then also its mean and
+        the mean |offset| / bound."""
         if "offsets" not in splats:
             return {}
         off = splats["offsets"].detach().abs()
+        if bound is None:
+            return {
+                "offset_abs_mean": off.mean().item(),
+                "offset_sat_frac": (off > 0.95 * self.cfg.head.max_offset).float().mean().item(),
+            }
+        rel = off / bound[:, None]
         return {
             "offset_abs_mean": off.mean().item(),
-            "offset_sat_frac": (off > 0.95 * self.cfg.head.max_offset).float().mean().item(),
+            "offset_sat_frac": (rel > 0.95).float().mean().item(),
+            "offset_bound_mean": bound.mean().item(),
+            "offset_bound_used": rel.mean().item(),
         }
 
     def _pos_stats(self):
@@ -1281,15 +2124,31 @@ class Trainer:
         # The model's weights are fixed during eval, so predict the Gaussians once
         # for the whole eval split.
         coord = scene.means.to(self.device, non_blocking=True)
+        feat, ref = self._split_ref(scene.feat.to(self.device, non_blocking=True))
+        feat, log_scale_ref = self._split_scale_ref(feat)
+        feat, normals = self._split_normals(feat)
         point = Point(
             coord=coord,
-            feat=scene.feat.to(self.device, non_blocking=True),
+            feat=feat,
             grid_size=self.cfg.trainer.point_grid_size,
             offset=torch.tensor([coord.shape[0]], device=self.device),
         )
+        feat_in = feat
+        if log_scale_ref is not None:
+            point["log_scale_ref"] = log_scale_ref
+            if self.cfg.input.scale_ref_feature:
+                feat_in = point["feat"] = self._scale_ref_input(feat, log_scale_ref)
+        self._utonia_input(point, coord, feat_in, normals, None, getattr(scene, "utonia_scale", 1.0))
+        if self.cfg.head.offset_bound_frac > 0:
+            point["offset_bound"] = self._offset_bound(scene, coord, ref, feat)
+        if ref is not None:
+            # Eval views are held-out views: never a reference view, nothing to exclude.
+            with torch.no_grad():
+                img, _ = self._image_features(scene, ref)
+            point["image_feat"] = torch.cat([point["image_feat"], img.to(point["image_feat"].dtype)], dim=1)
         with bn_batch_stats(self.model, self.cfg.trainer.eval_bn_batch_stats), self._autocast():
             splats = self.model(point, pos_radius=scene.fixed_pos_radius)
-        splats = {k: v.float() for k, v in splats.items()}
+        splats = self._sky_sh0_only({k: v.float() for k, v in splats.items()}, feat)
         splats = {
             "means": coord + splats["offsets"] if "offsets" in splats else coord,
             "quats": splats["quats"],
@@ -1300,17 +2159,17 @@ class Trainer:
 
         metrics = {"psnr": [], "ssim": [], "lpips": [], "images": []}
         for batch in scene.eval_loader:
-            for k, v in self.eval_step(batch, splats).items():
+            for k, v in self.eval_step(batch, splats, scene).items():
                 metrics[k].extend(v)
         return metrics
 
     @torch.no_grad()
-    def eval_step(self, batch, splats):
-        """Render each view of `batch` with the (activated) `splats` and return
-        per-image PSNR/SSIM/LPIPS lists."""
+    def eval_step(self, batch, splats, scene):
+        """Render each view of `batch` (views of `scene`) with the (activated) `splats`
+        and return per-image PSNR/SSIM/LPIPS lists."""
         camtoworlds = batch["camtoworld"].to(self.device, non_blocking=True)  # [B, 4, 4]
         Ks = batch["K"].to(self.device, non_blocking=True)                    # [B, 3, 3]
-        pixels = batch["image"].to(self.device, non_blocking=True) / 255.0    # [B, H, W, 3]
+        pixels = self._batch_pixels(batch, scene)                             # [B, H, W, 3]
         num_views, height, width = pixels.shape[:3]
         # Same SH degree the model is currently trained with.
         sh_degree = min(self.step // self.cfg.trainer.sh_degree_interval, self.cfg.head.sh_degree)
@@ -1377,7 +2236,10 @@ class Trainer:
         if step % self.cfg.trainer.log_train_steps == 0:
             print(f"[step {step}] { {k: v for k, v in metrics.items() if k not in ('image', 'image_scene')} }")
             self.logger.log(
-                {"step": step, **{f"train/{k}": metrics[k] for k in ("loss", "l1", "ssim", "psnr", "lr", "reg", "scale_mean", "scale_max", "scale_num_big", "opacity_mean", "offset_abs_mean", "offset_sat_frac", "mem_gib", "mem_reserved_gib", "step_time", "muon_skipped", "muon_peak_rms") if k in metrics}}
+                {"step": step, **{f"train/{k}": metrics[k] for k in ("loss", "l1", "ssim", "perceptual", "psnr", "lr", "reg", "scale_mean", "scale_max", "scale_num_big", "opacity_mean", "offset_abs_mean", "offset_sat_frac", "mem_gib", "mem_reserved_gib", "step_time", "muon_skipped", "muon_peak_rms") if k in metrics},
+                 # (036) split-head monitors
+                 **{f"train/{k}": v for k, v in metrics.items()
+                    if k.startswith(("gradnorm/", "trunk_grad/", "shn_", "offset_bound_", "utonia_", "fullres/", "lossgrad/"))}}
             )
         if "image" in metrics:
             caption = f"{metrics['image_scene']} | GT | render" if metrics.get("image_scene") else "GT | render"

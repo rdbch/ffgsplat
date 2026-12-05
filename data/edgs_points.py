@@ -49,6 +49,68 @@ class InputConfig:
     # feature standardization use the scene points only, so the scene rows are the
     # same as with False), and the model gets them as sky (see `core.trainer`).
     sky: bool = False
+    # With `head.scale_ref="knn"` (DL3DV): also give the model each point's
+    # reference scale as one more input channel, log(s_ref / trainer.point_grid_size)
+    # (~ -2..2; s_ref after the subset and augmentation factors), placed just
+    # before the sky flag (which stays the last channel); it goes through the
+    # feature MLP with the image features.
+    scale_ref_feature: bool = False
+    # What LitePT gets as input (033). "default": [rgb | feature MLP(image features,
+    # sky flag) | PE]. "utonia": only what Utonia's stem takes, [xyz | rgb | normal]
+    # (9 ch): xyz = the (augmented) coordinates shifted so the forward's scene points
+    # are centred in x / y with the floor (1st percentile of z) at 0 (Utonia's
+    # CenterShift, z-up training frame); the image features and the sky flag skip the
+    # backbone and go through their own MLP (`image_stream_dim`) into the head,
+    # concatenated with the backbone's output (`head.fusion_norm`). Needs
+    # pos_encoding none, rgb in `features`, head.skip concat, no scale_ref_feature.
+    backbone_input: str = "default"
+    # Normals for backbone_input="utonia": "zeros" (as Utonia for missing normals) or
+    # "pca" (precomputed per point, `dl3dv.normals_dir`, scripts/033_normals.py;
+    # rotated with the augmentation).
+    normals: str = "zeros"
+    # backbone_input="utonia": width and number of Linear layers of the image-stream
+    # MLP (image features + sky flag -> image_stream_dim, GELU between layers).
+    image_stream_dim: int = 128
+    image_stream_layers: int = 2
+    # Width of the image MLP's last layer (None = image_stream_dim): lets a wide image
+    # MLP end at the point stream's width, so both streams enter the head balanced.
+    image_stream_out: Optional[int] = None
+    # backbone_input="utonia": what the image stream gets besides the `features` blocks
+    # and the sky flag (034). "none": nothing more. "convnext": features computed live
+    # from each point's EDGS reference view (models/image_encoder.py, DINOv3 ConvNeXt-T
+    # stages 1-2 + RGB, 291 ch, sampled at ref_uv) + a 'no view' flag (1 ch: the point's
+    # reference view is one of the step's target views, so its image features are zeroed;
+    # no leak of target pixels). Views come from `image_pkg_dir` (JPEG packages,
+    # jobs/dl3dv_convert/convert_scene.py; frame order = the parser's).
+    image_source: str = "none"
+    image_pkg_dir: Optional[str] = None
+    image_encoder_weights: str = "/projects/hpc/radub/cache_dir/dinov3/convnext_tiny/model.safetensors"
+    image_encoder_pretrained: bool = True
+    # LR of the ConvNeXt = optimizer LR x this (AdamW group of its own); frozen for the
+    # first `image_encoder_freeze_steps` steps.
+    image_encoder_lr_mult: float = 0.1
+    image_encoder_freeze_steps: int = 1000
+    # Views per encoder chunk (each chunk is one gradient checkpoint).
+    image_encoder_chunk: int = 16
+    # Speed options of the image encoder (defaults = the behaviour before):
+    # gradient checkpoint per chunk (recomputes the chunk's forward in backward; off = faster, more memory),
+    # channels_last memory format, torch.compile of the two stages, and `image_encoder_every`: the
+    # stages get gradients only every this many steps (the per-point LayerNorms train every step).
+    image_encoder_checkpoint: bool = True
+    image_encoder_channels_last: bool = False
+    image_encoder_compile: bool = False
+    image_encoder_every: int = 1
+    # < 1: ConvNeXt runs on the reference views downscaled by this factor (cost ~ factor^2; RGB still
+    # sampled at full resolution). Changes the image features (coarser), unlike the options above.
+    image_encoder_input_scale: float = 1.0
+    # (038) Full-resolution level: a small stride-1 conv stem on the view (`_depth` conv3x3, `_ch`
+    # channels, no decoder), sampled at the point's exact pixel and concatenated after the stage
+    # features (before the no-view flag). Off = the model before (same weights / checkpoints).
+    image_encoder_fullres: bool = False
+    image_encoder_fullres_ch: int = 32
+    image_encoder_fullres_depth: int = 2
+    # Per-point LayerNorm of the stem's channels (gain init 0); off = raw, last conv zero-init.
+    image_encoder_fullres_norm: bool = True
     # Seed of the `max_points` subset (independent of the training RNG).
     seed: int = 0
     # How the `max_points` subset of the scene points is drawn: "random" (uniform) or
@@ -111,12 +173,28 @@ class InputConfig:
     # the training frame, so the PE sphere is exactly the sky sphere (with pos_sigma_k
     # = its sigma_k) however it was estimated.
     sigma_from: str = "points"
+    # Point clean-up mask (scripts/da3_point_check.py): directory with point_check.npz,
+    # "{scene}" filled with the scene id, e.g. $WORK/experiments/edgs_da3_check_t08-16/{scene}.
+    # Its `keep` (row-aligned with features.npz) removes scene rows before the subset is
+    # drawn and from the points mu / sigma come from; sky rows are untouched. None = off.
+    point_mask_dir: Optional[str] = None
     # Alignment check: fail if the median distance (pixels) between the projected
     # EDGS points and the pixels they were triangulated from exceeds this.
     max_align_error_px: float = 3.0
 
 
 def validate_input_config(cfg: InputConfig) -> None:
+    if cfg.backbone_input not in ("default", "utonia"):
+        raise ValueError(f"input.backbone_input must be default or utonia, got {cfg.backbone_input!r}")
+    if cfg.normals not in ("zeros", "pca"):
+        raise ValueError(f"input.normals must be zeros or pca, got {cfg.normals!r}")
+    if cfg.backbone_input == "utonia":
+        if cfg.pos_encoding != "none":
+            raise ValueError("input.backbone_input=utonia takes no PE: set input.pos_encoding=none")
+        if "rgb" not in cfg.features:
+            raise ValueError("input.backbone_input=utonia needs rgb in input.features")
+        # input.scale_ref_feature: supported since 036 (the channel goes to the image stream,
+        # before the sky flag; see Trainer._forward_backward / eval_scene).
     if cfg.source not in ("mcmc", "edgs"):
         raise ValueError(f"input.source must be 'mcmc' or 'edgs', got {cfg.source!r}")
     unknown = set(cfg.features) - {"rgb", *FEATURE_BLOCKS}
@@ -242,6 +320,17 @@ def load_edgs_points(cfg: InputConfig, scene_dir: str, parser, train_indices) ->
         raise ValueError(f"{scene_dir}: input.sky=true but features.npz has no sky points")
     sky_rows = rows[is_sky_all[rows]]
     rows = rows[~is_sky_all[rows]]
+    mask_keep = None
+    if cfg.point_mask_dir:
+        mask_path = os.path.join(cfg.point_mask_dir.format(scene=os.path.basename(os.path.normpath(scene_dir))),
+                                 "point_check.npz")
+        mask_keep = np.load(mask_path)["keep"]
+        if len(mask_keep) != len(valid):
+            raise ValueError(f"{mask_path}: {len(mask_keep)} rows, features.npz {len(valid)}")
+        num_before_mask = len(rows)
+        rows = rows[mask_keep[rows]]
+        print(f"[{os.path.basename(os.path.normpath(scene_dir))[:8]}] point mask: {len(rows)} of "
+              f"{num_before_mask} scene points kept")
     if cfg.subset not in ("random", "complexity", "quantile"):
         raise ValueError(f"input.subset must be random, complexity or quantile, got {cfg.subset!r}")
     if cfg.subset != "random" and "complexity" not in npz.files:
@@ -311,7 +400,9 @@ def load_edgs_points(cfg: InputConfig, scene_dir: str, parser, train_indices) ->
     # parser's frame, for the PE radius (`pos_radius="sigma"`): the same r whatever subset
     # is drawn, and the sky sphere (built from all of them) stays inside |p| <= 1.
     scene_all = np.flatnonzero(valid & ~is_sky_all) if cfg.drop_invalid else np.flatnonzero(~is_sky_all)
-    xyz_all = transform_points(parser.transform, np.stack([vertex["x"], vertex["y"], vertex["z"]], 1)[scene_all].astype(np.float64))
+    if mask_keep is not None:
+        scene_all = scene_all[mask_keep[scene_all]]
+    xyz_all =transform_points(parser.transform, np.stack([vertex["x"], vertex["y"], vertex["z"]], 1)[scene_all].astype(np.float64))
     scene_mu = xyz_all.mean(0)
     scene_sigma = float(np.sqrt(((xyz_all - scene_mu) ** 2).sum(1).mean() / 3))
     del xyz_all
@@ -345,4 +436,6 @@ def load_edgs_points(cfg: InputConfig, scene_dir: str, parser, train_indices) ->
         "pca_basis_sha1": meta.get("pca_basis_sha1"),
     }
     return {"means": means, "rgb": rgb, "features": features, "feature_dims": feature_dims,
-            "is_sky": is_sky, "scene_mu": scene_mu, "scene_sigma": scene_sigma, "info": info}
+            "is_sky": is_sky, "scene_mu": scene_mu, "scene_sigma": scene_sigma, "info": info,
+            # Reference view (parser image index) and pixel ([-1, 1], outer edges) per row.
+            "ref_cam": edgs_to_parser[ref_cam[rows]].astype(np.int64), "ref_uv": ref_uv[rows].astype(np.float32)}

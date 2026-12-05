@@ -1,9 +1,10 @@
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Dict, Optional
 
 from data.augment import AugmentConfig
+from data.image_augment import ImageAugmentConfig
 from data.edgs_points import InputConfig
-from core.trainer import DataConfig, HeadConfig, ModelConfig, TrainerConfig, WandbConfig
+from core.trainer import BackboneConfig, DataConfig, HeadConfig, ModelConfig, TrainerConfig, WandbConfig
 
 
 @dataclass
@@ -25,6 +26,13 @@ class OptimizerConfig:
     muon_update_scale: str = "moonlight"
     muon_momentum: float = 0.95
     muon_polar_steps: int = 6
+    # (039) Muon on every weight it can take, not only the hidden Linears: the Utonia
+    # hypercolumn projections, the image MLP's first layer, Utonia's sparse-conv kernels (CPE,
+    # flattened [out, k^3 * in]), ConvNeXt's pointwise Linears + stage-2 downsampling conv, the
+    # full-resolution stem's hidden convs. Stays on AdamW: input layers (Utonia embedding, ConvNeXt
+    # patchify stem, the stem's first conv, feature MLP / skip inputs), the GS head outputs,
+    # depthwise convs, norms / gains / biases. Pretrained parts keep their lr multipliers.
+    muon_extend: bool = False
     # Decoupled weight decay; kept minimal (per-scene fitting, nothing to
     # regularize towards). 0 disables it.
     weight_decay: float = 1e-6
@@ -35,11 +43,22 @@ class OptimizerConfig:
     final_lr_ratio: float = 0.01
     # Max global grad norm of the model's weights; 0 disables clipping.
     grad_clip: float = 1.0
+    # (036, Muon only) `grad_clip` applied to each optimizer group on its own instead of
+    # globally: a spike in one group does not shrink every group's step.
+    grad_clip_per_group: bool = False
+    # (036, Muon only, needs `head.split`) LR multipliers of the GS head's output groups:
+    # keys scales, quats, opacities, sh0, shN, offsets (the offset head); missing = 1.
+    head_lr_mult: Dict[str, float] = field(default_factory=dict)
+    # (036, Muon only) Decoupled weight decay of the fusion MLPs' weight matrices
+    # (`head_mlp`, `image_mlp`); None = `weight_decay`.
+    fusion_weight_decay: Optional[float] = None
 
 
 @dataclass
 class Config:
     model: ModelConfig = field(default_factory=ModelConfig)
+    # Point backbone: LitePT (`model`, default) or a pretrained Utonia encoder (033).
+    backbone: BackboneConfig = field(default_factory=BackboneConfig)
     head: HeadConfig = field(default_factory=HeadConfig)
     data: DataConfig = field(default_factory=DataConfig)
     optimizer: OptimizerConfig = field(default_factory=OptimizerConfig)
@@ -47,5 +66,8 @@ class Config:
     wandb: WandbConfig = field(default_factory=WandbConfig)
     # Train-time scene augmentation; disabled by default (single-scene overfit).
     augment: AugmentConfig = field(default_factory=AugmentConfig)
+    # (037) Image-level augmentation (point RGB / reference views / targets); off by default.
+    # Its own section, so it is not part of the DL3DV scene-cache key.
+    augment_image: ImageAugmentConfig = field(default_factory=ImageAugmentConfig)
     # Input points / per-point features; defaults = MCMC reference means + rgb.
     input: InputConfig = field(default_factory=InputConfig)

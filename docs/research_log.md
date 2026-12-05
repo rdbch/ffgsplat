@@ -292,6 +292,18 @@ Restart of the 120-scene run: jobs 770 + 771 (`RESUME=latest`, after 770),
 72 h each, same config as 767/768, wandb `n9w7wldz`. Step 5: 6.8 s/step,
 68 GB allocated / 97.5 GB reserved.
 
+**Results** (job 770: steps 0–12k on one H200, then cancelled; job 790 resumed it on
+2 x full H200 with DDP, finished 2026-10-21 15:10 UTC; ~3.7 s/step, 101 GB reserved at the
+end), step 59999, PSNR / SSIM / LPIPS:
+
+| | eval_seen (10) | bounded / unbounded PSNR | eval_unseen (13) | bounded / unbounded PSNR |
+|---|---|---|---|---|
+| 018 | 19.54 / 0.672 / 0.399 | 19.96 / 19.13 | 17.58 / 0.616 / 0.442 | 17.48 / 17.69 |
+
+- Seen rises to the end (18.23 at 10k, 19.09 at 28k, 19.54 at 60k); unseen is flat at
+  17.4–17.6 from ~4k on, so the gap grows from 0.2 to 2.0 dB.
+- Seen: bounded +0.8 dB over unbounded; unseen: no difference.
+
 ---
 
 ## 2026-10-20 · 019c — input→head skip, per-pixel background, kNN views + frustum cull (10 scenes)
@@ -373,8 +385,20 @@ eval_unseen PSNR over training:
 - All three: unseen flat after ~2k steps while seen keeps rising, the same
   pattern as job 790 (expected with 10 training scenes).
 
-**Final results (step 10k): pending — to be added when the runs finish**
-(estimated R4 ~04:00, R0 / R3 ~07:15 UTC on 2026-10-21).
+**Final results** (step 9999; R4 9.7 h, R0 / R3 12.8–12.9 h of wall time), PSNR / SSIM / LPIPS:
+
+| run | eval_seen (10) | bounded / unbounded seen | eval_unseen (13) |
+|---|---|---|---|
+| R0 | 20.48 / 0.671 / 0.402 | 20.76 / 20.19 | 15.85 / 0.555 / 0.515 |
+| R3 | 20.42 / 0.680 / 0.385 | 20.78 / 20.06 | 16.44 / 0.568 / 0.487 |
+| R4 | 19.88 / 0.673 / 0.389 | 20.37 / 19.39 | **16.56** / 0.570 / 0.484 |
+
+- Skip + colour residual (R0 → R3): **+0.59 dB unseen** (+0.85 at 5.5k), LPIPS −0.028
+  unseen / −0.017 seen; seen PSNR equal (−0.06).
+- Culling (R3 → R4): unseen +0.12 dB, but **seen −0.54 dB** (bounded −0.41, unbounded
+  −0.67), the same −0.52 as at 5.5k: a real loss, not step-to-step noise as read at 7k.
+  ~25 % less wall time.
+- R4 is the base of 022 (its unseen over the first 3 of the 13: 17.79).
 
 **Full run (120 scenes).** The R4 config (skip + colour residual, per-pixel
 background, kNN views, culling) on the whole training split, otherwise as
@@ -383,7 +407,20 @@ eval every 2000), 2 × full H200, 700G RAM. The skip should give back the
 per-point detail LitePT's voxel pooling merges away. Submitted 2026-10-21 as
 jobs 831 + 832 (`019_submit.sh c-full-chain`, `RESUME=latest`, 832 after
 831), pending for GPUs (starts when 790 ends, ~15:00 UTC). Compare with 790.
-Results: pending.
+
+**Results.** 831 and 832 failed at startup (torchrun child error, 15 s each); resubmitted
+as job 833 (2 d 4 h 56 min, finished 2026-10-23 20:35 UTC, ~2.9 s/step, 91 GB reserved),
+wandb `cjd69r1w`. Step 59999, PSNR / SSIM / LPIPS:
+
+| run | eval_seen (10) | eval_unseen (13) | unseen bounded / unbounded PSNR |
+|---|---|---|---|
+| 018 (790) | 19.54 / 0.672 / 0.399 | 17.58 / 0.616 / 0.442 | 17.48 / 17.69 |
+| 019c full (833) | 19.64 / 0.680 / 0.382 | **18.11 / 0.632 / 0.421** | 18.64 / 17.49 |
+
+- **Unseen +0.53 dB**, LPIPS −0.021: the 10-scene gain of the skip carries over to the full
+  data. Seen +0.10.
+- The gain is on bounded unseen scenes (+1.16); unbounded −0.20.
+- Same plateau shape: unseen 17.98 at 10k, best 18.23 at 52k; seen still rising slowly.
 
 ---
 
@@ -771,17 +808,1061 @@ on the model forward; spconv runs fp16, predictions cast back to fp32). Rest as 
 split, 1M / 1.25M points + all sky, 2 x full H200 x grad accum 4 x 8 views = 64 views per
 update, LR 4e-4, 60k steps, eval every 2000 on 10 eval_seen + 13 eval_unseen. Three changes
 at once vs 1016 (width, features, sigma).
+Note: 027's input is **not** 1016's: v2_trim features (native-res VGG, DINO stride 7) and
+trimmed sky σ vs 1016's old features (DINO stride 14 at 560×560) and σ from all points.
+At 50k: seen 20.21 / unseen 18.74 vs 1016's 20.55 / 19.02 (−0.3 dB). 028 separates the two.
 
 Memory check (job 1352, 1 H200, 40 steps on 4 training scenes at full points): bf16 72 GB
 allocated / 76 GB reserved, ~2.5 s/step; fp32 98 / 105 GB, ~5.6 s/step (bf16: −27 % memory,
 2.2x faster). Submitted with `jobs/ffgsplat_027_submit.sh` (96 CPUs, 700G, 72 h, one job;
 expected ~45 h).
 
-**Results: running.**
+**Results** (job 1353, finished 2026-10-28 21:32 UTC, 2 d 6 h; ~3.2 s/step, 107 GB reserved
+per GPU, wandb `1084uxfo`), step 59999, PSNR / SSIM / LPIPS:
+
+| | eval_seen (10) | eval_unseen (13) | unseen bounded / unbounded PSNR |
+|---|---|---|---|
+| 1016 (022 full) | 20.59 / 0.691 / 0.372 | 19.03 / 0.641 / 0.412 | 19.20 / 18.84 |
+| **027** | 20.28 / 0.677 / 0.388 | 18.80 / 0.632 / 0.425 | 18.96 / 18.61 |
+
+- **−0.31 dB seen, −0.23 dB unseen** vs 1016, behind at every eval from 2k on (−0.6 / −0.3
+  at 2k, −0.3 / −0.2 to −0.4 after): the wide model does not help on the full data with
+  this input. Not separable from the features / σ change (→ 028).
+- Unseen plateau as 1016: 18.59 at 10k, 18.80 at 60k (best).
+- Unseen per scene vs 1016: 07d9f972 20.51 (−0.26), 0a1b7c20 20.60 (−0.45), 26fd2335 18.59
+  (+0.17), 2f3e1c0f 18.08 (−0.13), 3b7529dc 19.00 (−0.70), 3bb894d1 18.97 (−0.60), 5c3af581
+  18.26 (+0.35), 6d81c5ab 15.07 (+0.14), 7a9f9766 19.55 (−0.12), ba55c875 21.05 (−0.40),
+  d3af8212 20.52 (−0.55), dafa9c7c 15.73 (+0.08), ef59aac4 18.42 (−0.57).
+- On the 10-scene runs' 3 unseen scenes: 19.90 (1016: 20.08, 026: 18.93).
+
+---
+
+## 2026-10-28 · 028 — wide model + bf16 on 1016's input (120 scenes, 60k steps)
+
+**Why.** 027 trails 1016 by ~0.3 dB (seen and unseen) but changes width, features, σ and
+precision at once. 028 = 027 with 1016's input, so 028 vs 1016 isolates width + bf16 and
+028 vs 027 isolates v2_trim features + sky σ (jointly).
+
+**Change** vs 027: `input.edgs_dir=edgs_feat_dl3dv_sky_cplx` (old features, as 1016) and
+`input.sigma_from=points` (default, as 1016). Everything else as 027. Submitted with
+`jobs/ffgsplat_028_submit.sh` (job 1410, queued behind 027).
+
+**Status: incomplete (node failures).** Job 1410 ran twice:
+
+- 1st start 2026-10-29 03:00 UTC (wandb `nlmg3ej9`): reached ~10.8k steps, then the node
+  failed (wandb silent from 12:03, Slurm `NODE_FAIL` 2026-10-30 12:52). Checkpoints
+  `step_003999` … `step_009999` are from this run.
+- Requeued by Slurm 2026-10-30 14:23 (wandb `2ejke9nd`): **started from scratch** (the
+  submit has no `RESUME`, and `RESUME=latest` looks in the 022 script's output dir, not
+  `trainer.output_dir`), overwrote `step_001999`, got SIGTERM at step ~2960 (16:56), then
+  hung until the 72 h `TIMEOUT` (2026-11-03 10:19).
+
+Eval so far (PSNR, seen / unseen), same steps as 1016 and 027:
+
+| step | 1016 | 027 | 028 |
+|---|---|---|---|
+| 2k | 18.32 / 18.16 | 17.69 / 17.83 | 17.49 / 17.45 |
+| 4k | 19.17 / 18.70 | 18.83 / 18.50 | 18.35 / 18.03 |
+| 6k | 19.37 / 18.77 | 18.99 / 18.62 | 19.01 / 18.35 |
+| 8k | 19.58 / 18.83 | 19.19 / 18.63 | 19.05 / 18.22 |
+| 10k | 19.70 / 18.93 | 19.40 / 18.59 | 19.20 / 18.28 |
+
+At 10k: 19.20 / 0.646 / 0.425 seen, 18.28 / 0.615 / 0.453 unseen. 028 is not ahead of 027
+(−0.2 / −0.3 at 10k), so far nothing points to the v2 input as the cause of 027's gap; too
+early to conclude. Resume from `step_009999.pt` with an explicit `RESUME=<path>` when the
+nodes are back.
+
+---
+
+## 2026-11-04 · 029 — where the all-scenes models fail (analysis, no training)
+
+Inference-only analyses of 018 (`n9w7wldz`, no skip / no sky) and 1016 (`uu1pmhjd`, 022
+full) on the 13 eval_unseen + 10 eval_seen scenes. Scripts `scripts/029_error_by_distance.py`,
+`029_export_ply.py`, `029_voxel_collapse.py`; viewer `$WORK/viewers/distance`
+(`prep_distance.py`); predicted Gaussians as PLYs in `experiments/029_gaussians/<run>/`.
+
+**Error by distance from the scene centre.** Every pixel binned by the 3D point it shows,
+from a z-buffer of all valid EDGS points (independent of the model, so the bins are the same
+for every checkpoint), distance |x| in frame units (every scene has COLMAP r95 = 3.56);
+"empty" = no EDGS point behind the pixel. Steps 2k → 60k, PSNR pooled over the scenes:
+
+| band (pixel share) | 018 unseen @60k | 018 Δ unseen / seen | 1016 unseen @60k | 1016 Δ unseen / seen |
+|---|---|---|---|---|
+| \|x\| < 1 (45 %) | 17.92 | +0.55 / +3.16 | 18.71 | +0.80 / +1.90 |
+| 1–2 (34 %) | 17.07 | +0.42 / +2.36 | 17.87 | +0.69 / +1.96 |
+| 2–4 (17 %) | 16.39 | +0.49 / +2.47 | 17.20 | +0.71 / +2.67 |
+| 4–8 (1.3 %) | 16.13 | +1.40 / +1.13 | 16.72 | +0.90 / +2.97 |
+| > 8 (0.6 %) | 17.38 | +1.18 / +2.28 | 18.00 | +0.57 / +2.40 |
+| empty (2.5 %) | 8.75 | −0.61 / +5.78 | 20.91 | +0.23 / +7.30 |
+
+- The hypothesis "unseen scenes keep improving at the centre but not far away" does not hold:
+  on unseen scenes every band gains only +0.4–0.9 dB (018: up to +1.4 in the sparse far bands),
+  nearly all of it before 10k; on seen scenes every band keeps improving (+1.1–3.2). The
+  seen / unseen gap grows at every distance.
+- PSNR does fall with distance (unseen 1016: 18.7 at the centre → 16.7 at 4–8). The worst
+  pixels are the **empty** ones: 8.8 dB on unseen scenes without the sky sphere (and dropping
+  during training), **20.9 dB with it** (1016).
+- Per-image PSNR reproduces W&B within ±0.03 dB (both runs, seen and unseen).
+
+**Points that share a voxel** (two unseen scenes, step 60k, fixed eval subsets; voxel 0.005 as
+LitePT's grid): 4.9–5.2 % of the points share a voxel in the bounded scene (07d9f972, max 5
+per voxel), 27–28 % in the unbounded one (ef59aac4, max 17). Within-voxel spread relative to
+the median random-pair distance (0 = identical):
+
+| | 018 bounded / unbounded | 1016 bounded / unbounded |
+|---|---|---|
+| x0 (input) | 0.34 / 0.33 | 0.28 / 0.32 |
+| stem output | 0.42 / 0.63 | 0.37 / 0.51 |
+| LitePT output | 0.24 / 0.41 | 0.19 / 0.29 |
+| sh0 (colour) | 0.18 / 0.46 | 0.19 / 0.36 |
+| identical voxels | 0 % | 0 % |
+
+- Points in the same voxel do **not** get the same embedding: the stem (SubMConv3d) keeps each
+  point's own features at the kernel centre; LitePT's output is closer inside a voxel (the
+  pooled context is shared) but never identical, through the decoder's finest skip (E1
+  features per point). Even 018 (no input → head skip) predicts different Gaussians for them,
+  so the skip's gain (019c) is not a fix for collapsed voxels.
+- Two forwards on identical input differ at **every** point (median |Δ LitePT output|
+  0.17–0.38), single-voxel points included: the non-determinism is not from duplicate points.
+  Likely cause (not verified): `GridPooling(shuffle_orders=True)` reshuffles the serialization
+  orders on every forward, eval included, which changes the attention windows. Its effect on
+  eval PSNR is small (±0.03 dB above).
+
+---
+
+## 2026-11-11 · 030 — sky points with sh0 only (120 scenes, 60k steps)
+
+**Why.** The sky sphere's points are a far background; a view-dependent colour on them is
+not wanted. 030 lets the sky carry only its view-independent colour.
+
+**Change** vs 028: `head.sky_sh0_only=true`. The sky rows' `shN` (flag = last input channel)
+is set to zero after the head, in `_forward_backward` and `eval_scene`
+(`Trainer._sky_sh0_only`), so it is neither rendered nor given a gradient; their `sh0`,
+opacity, scale and rotation train as before, and scene points are unchanged. Everything
+else as 028. Submitted with `jobs/ffgsplat_030_submit.sh` (job 1582, from scratch).
+
+**Results** (job 1582, 2026-11-12 08:38 → 11-14 11:38, wandb `6bt8g9hj`), step 59999, PSNR / SSIM / LPIPS,
+with 028's final (job 1573, resumed from `step_009999.pt` with an explicit `RESUME`, wandb `nlmg3ej9`):
+
+| | eval_seen (10) | eval_unseen (13) | unseen bounded / unbounded PSNR |
+|---|---|---|---|
+| 1016 (022 full) | 20.59 / 0.691 / 0.372 | 19.03 / 0.641 / 0.412 | 19.20 / 18.84 |
+| 027 | 20.28 / 0.677 / 0.388 | 18.80 / 0.632 / 0.425 | 18.96 / 18.61 |
+| 028 | 20.34 / 0.677 / 0.389 | 18.46 / 0.626 / 0.432 | 18.53 / 18.39 |
+| 030 | 19.96 / 0.673 / 0.394 | 18.31 / 0.622 / 0.434 | 18.47 / 18.13 |
+
+- 028 vs 027 (v2_trim + sky sigma vs old input): seen +0.06, **unseen −0.34**: the v2 input helps
+  unseen; it is not the cause of 027's gap. 028 vs 1016 (width + bf16, never separated): −0.25 / −0.57.
+- 030 vs 028: −0.38 seen, −0.15 unseen, mostly unbounded (−0.26 vs −0.06 bounded; 26fd2335 17.77 →
+  16.68): the sky needs some view dependence (it sits at a finite radius, so shN likely fakes parallax).
+- All six 120-scene runs are in their final unseen order by 20k (1016 > 027 > 028 > 030 > 019c > 018):
+  20k screens rank like 60k runs; unseen moves ±0.15 between evals.
+
+---
+
+## 2026-11-17 · 031 — clean points, voxel 0.01, offsets 3 vox, cluster views x 32 (120 scenes, 200k steps)
+
+**Clean points (DA3 depth check).** DA3MONO-LARGE depth for every DL3DV image (`scripts/da3_mono_depth_dl3dv.py`,
+jobs 1685–1701, `<scene>/gaussian_splat/da3mono/*.tif`, 1008 x 574 float32, 109 GB), per-image affine fit
+z = a d + b to the COLMAP sparse points, then every v2_trim EDGS point is compared with the aligned DA3
+depth at its reference pixel (`scripts/da3_point_check.py`, no EDGS rerun; best of the 3 x 3 pixels,
+DA3 blurs edges). Strict filter (`experiments/edgs_da3_check_t08-16/<scene>/point_check.npz`, `keep`):
+|z / DA3 − 1| ≤ 0.08 inside r 0.5 of the sky sphere, ramping to 0.16 at r 0.75, points behind their
+reference camera dropped. Median 60 % kept (5.6–91 %); 12 scenes end below 1.25M points (8fdc5130 0.24M,
+56452d9c 0.41M) and use all they have. The error grows outward (07d9f972: 3–5 % median inside 0.5 R,
+10–12 % at 0.5–1 R, 28 % outside), and far EDGS points are deeper than DA3 (+14 % median). Scenes where
+DA3 aligns badly (fit error > 10 %: 18 of 133) are reflective / tiny-baseline scenes whose points are
+genuinely bad (viewer + `edgs_da3_check_t08-16_k3`, an adaptive per-image tol, rescues mostly haze and
+ray-shaped fans) → strict kept. Viewer: `$WORK/viewers/da3_clean` (sliders for tol / ramp / max r).
+Before the filter: 0.1–1 % of "valid" points lie behind their own reference camera; points fan out
+along camera rays in every scene.
+
+**Voxel size** (`scripts/voxel_stats.py`, `experiments/voxel_stats/*.json`, 133 scenes, clean points,
+one training forward of 1M / 1.25M in the training frame): at LitePT's 0.005 a forward has 1.15
+points / voxel, 77 % of points alone, 35 % of voxels with no occupied 3 x 3 x 3 neighbour, and the
+first pools shrink the cloud only x1.41 / x1.78 (x3.6 only at 0.08): the first stages act per point.
+Density varies ~5x across scenes despite COLMAP-r95 normalization (8-NN spacing 0.0047–0.024, p10–p90);
+the voxel giving 2 points / voxel equals the scene's 8-NN spacing within ±5 % (a density-normalized
+grid would equalize occupancy — not done yet). Cleaning removes the floaters that stay isolated at
+every scale (raw: ~12 % isolated voxels even at 0.3; clean: ~0). Chosen: **0.01** (≈ median 8-NN
+spacing 0.0116, ~2 points / voxel, 20 % isolated).
+
+**Change** vs 1016, all in the living config `jobs/ffgsplat_031_submit.sh` (CHANGES block; new changes
+go there): (1) v2_trim extraction, (2) `input.sigma_from=sky`, (3) `input.point_mask_dir` = the strict
+DA3 masks (new loader option, `data/edgs_points.py`: scene rows and the mu / sigma points), (4)
+`trainer.point_grid_size=0.01`, (5) offsets 3 voxels = `head.max_offset=0.03` (4x 1016's 0.0075;
+watch `offset_sat_frac`, cap 4 vox), (6) `data.train_view_sampling=cluster` (new: training cameras
+k-means'd by centre + look point into 32 clusters, one random view from each per forward,
+`core/trainer.py view_clusters`) with `data.train_batch_size=32`, (7) 4 x full H200, grad accum 1 →
+128 views per update (1016: 64), fp32, LR 4e-4, **200k steps**, eval every 4000, save every 5000.
+
+Memory test (jobs 1742–1745, 1 H200, 4 scenes, full points, 20 steps x 2 forwards): 16 views fp32
+31 GB (39 reserved) 1.56 s/step; 16 bf16 23 GB 1.01 s; **32 fp32 32 GB (39) 1.78 s**; 32 bf16 29 GB
+1.37 s. 1016 used ~100 GB / GPU: the 0.01 grid makes the deeper stages much smaller. Culling keeps
+~100 % with cluster views (kNN: 56–88 %). bf16 still untested on its own (028 confounds it).
+
+Job 1746 (4 scenes x 32 views per update, LR 4e-4, warmup 5 %) was cancelled after 8 min: too few
+scenes per update and a 10k-step warmup. Final settings (CHANGES 7b–9): **grad accum 2 → 8 scenes x 32
+views = 256 views per update** (each micro-batch is one scene; 1016: 8 scenes x 8 views), **LR 5.5e-4**
+(sqrt scaling on views per scene, rounded down: views of one scene are correlated), **opacity reg 0.01 →
+0.001**, **warmup 2k steps** (`optimizer.warmup_pct=0.01`; OneCycle 0.1 x LR → LR, cosine to 0.01 x LR).
+Loss check before relaunch: per-view loss / num_views, micro-batches x 1 / accum, all-reduce / world
+size → the update's gradient is the mean over all its views; the opacity reg is applied once per
+forward; grad clip 1.0 practically never hits (grad norm 0.1–0.3); Muon and AdamW share the LR.
+**Job 1747** (submitted 2026-11-17; RAM 1000G — the node caps one job at 1 TiB, `MaxMemPerNode`).
+Many changes at once vs 1016: a gain can't be attributed; ablations (grid, offsets, views) after.
+
+**Status (2026-11-19).** 1747 was cancelled at its step_014999 checkpoint (verified, backup in
+`experiments/ckpt_backup/031_1747/`) and resumed as **job 1765** (same wandb run `btbdet71`) with 64 CPUs
+(12 loader workers / rank) and 800G: same 2.1 s/step, RAM ~400 GiB (1747: ~600). Inference on the 10k /
+30k / 50k / 70k checkpoints, 23 eval scenes (`viewers/infer_031`, `prep_infer.py`, jobs 1786 / 1787):
+
+| step | eval_seen PSNR | eval_unseen PSNR | scene offset mean / p95 (vox) | sky offset mean (vox) | sky at ±3 vox | median max scale | mean opacity |
+|---|---|---|---|---|---|---|---|
+| 10k | 21.11 | 19.15 | 0.45 / 1.14 | 1.58 | 0.0 % | 0.0100 | 0.10 |
+| 30k | 21.71 | 18.98 | 0.51 / 1.32 | 2.14 | 3.1 % | 0.0108 | 0.09 |
+| 50k | 21.95 | 18.94 | 0.53 / 1.35 | 2.32 | 6.5 % | 0.0111 | 0.10 |
+| 70k | 22.19 | 18.79 | 0.56 / 1.48 | 2.54 | 10.4 % | 0.0110 | 0.10 |
+
+(offsets / opacity: unseen; scale: mean of unseen and seen medians.) Seen keeps improving, unseen drifts
+down slowly. The rising `offset_abs_mean` is mostly the **sky** offsets running into the tanh cap
+(scene points ~0.1 % saturated). **Scales stay at their constant init** (median 0.011 vs
+`init_scale` 0.01) although the point spacing spans ~18x across scenes, and the mean opacity stays at
+its init 0.1 with ~45 % of Gaussians below 0.05. Per-parameter LRs: vanilla GS gives every Gaussian
+attribute its own Adam LR (means 1.6e-4 x scene_scale decayed 100x, scales 5e-3, quats 1e-3, opacities
+5e-2, sh0 2.5e-3, shN 2.5e-3/20); here every attribute comes from output layers sharing one LR
+(AdamW 5.5e-4 on the GS head and the offset head) → 032.
+
+## 2026-11-19 · 032 — per-point kNN reference scale + spacing input + init opacity 0.25 (10-scene screens)
+
+**Question**: does starting every Gaussian at its point spacing (instead of a constant 0.01) fix the
+scales that 031 never learns, and does it help unseen PSNR?
+
+**Change** (all new options, off by default; 031 / 1765 unchanged):
+- **10. `head.scale_ref=knn`**: log-scale = residual on the point's reference scale,
+  `log s = log max_scale + logsigmoid(gain·raw + logit(s_ref / max_scale))`, scale bias init 0, so at
+  zero head output s = s_ref exactly. s_ref = RMS distance to the 3 nearest neighbours in the scene's
+  full clean cloud (sky among sky; as `simple_trainer.py`'s init), precomputed per scene by
+  `scripts/032_knn_scale_ref.py` (`experiments/knn_scale_ref_032/<scene>/knn.npz`, the trainer's own
+  `_load_points`, checked by count + checksum on load), x (N_scene / N_forward)^(1/3) for the random
+  1M / 1.25M subset (spacing ~ density^(-1/3); needs `frustum_cull` none / subset), x the augmentation
+  scale; capped at max_scale / 2. Carried as an extra fp16 column of `scene.feat` (after the sky flag)
+  through sampling / culling / loader workers and split off before the model
+  (`Trainer._split_scale_ref`). `head.scale_gain` (raw scale x gain ≈ gain x LR on the scales) exists,
+  kept at 1.
+- **10b. `input.scale_ref_feature=true`**: the same value as a network input, log(s_ref / grid) (~ -2..2),
+  one more channel before the sky flag, through the feature MLP: the network sees the local density.
+- **11. `head.init_opacity` 0.1 → 0.25** (sigmoid slope 2.1x larger; the scale gradient ~ opacity).
+  Opacity has no cap besides the sigmoid (and gsplat's 0.99 alpha clamp); only `opacity_reg` pushes it
+  down. Open whether 031's ~0.1 mean is an equilibrium of redundant overlapping points (many
+  Gaussians per ray, `1 - (1 - a)^N`) or an init effect: if C's mean falls back to ~0.1 it is the former.
+- Full 4-GPU config: `jobs/ffgsplat_032_submit.sh` (031 + 10, 10b, 11; waits for 1765's GPUs).
+
+kNN spacing (job 1788, 23 scenes): e.g. 032dee9f median 3-NN RMS 0.0048 in the full cloud → 0.0060 in
+a 1.25M forward (p95 0.030), sky 0.054 — vs 031's constant 0.01 for every Gaussian.
+
+**Setup** (`jobs/ffgsplat_032_small_submit.sh`, one 3g.71gb slice each): train on the split's 10
+eval_seen scenes, eval on them + the 13 unseen, 031's recipe otherwise (clean points, grid 0.01, offsets
+3 vox, 32 cluster views, opacity reg 0.001, warmup 1 %), grad accum 2 → 64 views / update, LR 4e-4,
+20k steps, eval every 2000.
+
+| run | change | job | wandb |
+|---|---|---|---|
+| A | baseline = 031 recipe | 1789 | `59lcg6x7` |
+| B | + 10 + 10b (init opacity 0.1) | 1791 | `vcpll4pr` |
+| C | + 10 + 10b + 11 | 1790 (after 1788) | `jwwsnjhr` |
+
+**Results** (all three finished 2026-11-19, ~19 h each; eval means over 10 seen / 13 unseen scenes):
+
+| run | seen PSNR 2k → 20k | seen LPIPS 20k | unseen PSNR 2k → 20k | unseen LPIPS 20k | unseen bounded / unbounded 20k |
+|---|---|---|---|---|---|
+| A | 20.94 → 23.26 | 0.292 | **18.22** → 17.55 | **0.443** | 17.44 / 17.68 |
+| B | 20.99 → 23.33 | 0.290 | 18.17 → 17.41 | 0.448 | 17.37 / 17.46 |
+| C | 20.99 → 23.33 | 0.290 | 18.11 → 17.46 | 0.446 | 17.45 / 17.48 |
+
+Training stats (means over step windows): opacity A 0.108 → 0.141 (1–2k) → 0.119 (19–20k); C 0.194 (first
+200 steps) → 0.150 → 0.121; B 0.094 → 0.149 → 0.125. Mean scale: A 0.011 → 0.023, B 0.015 → 0.023,
+C 0.013 → 0.022. Step time 3.3 s, ~36 GB reserved for all three.
+
+- **kNN scale reference + spacing input (B vs A): small but real, and opposite on seen / unseen**
+  (re-checked 2026-11-22 per scene, paired over all 10 evals). Seen: +0.08 dB at 20k, better on **10 / 10**
+  scenes, positive at 9 of 10 evals. Unseen: −0.14 dB, negative at **all 10 evals** (−0.05 … −0.21),
+  carried by a few scenes that lose in B *and* C (so not noise): ef59aac4 −0.71 / −0.86, 3bb894d1
+  −0.63 / −0.39, 26fd2335 −0.52 / −0.51 (all unbounded), d3af8212 −0.29 / −0.76; others gain up to
+  +0.37. Code path re-read (split of the column, augmentation scale, eval path, model residual): active
+  and as intended; at step 0 C's mean scale is 0.019 vs A's 0.011. A reaches the same *mean* scale on its
+  own (0.011 → 0.023); whether its *per-point* scales follow the spacing is not measured (needs inference).
+  Noise floor: A vs B mean seen PSNR swings ±0.1 dB between neighbouring evals; no repeated seed run.
+- **Init opacity 0.25 (C vs B): no effect.** The mean opacity falls back to ~0.12 within 2k steps in
+  all runs → **~0.12 is an equilibrium**, not an init effect (most likely many overlapping Gaussians per
+  ray; the per-ray overlap is not measured). Seen identical, unseen +0.05 dB.
+- **All three overfit from the first eval.** Unseen PSNR is best at 2k steps and falls ~0.7 dB to 20k
+  while seen rises ~2.3 dB; the same pattern as 031 (below). With 10 training scenes this is expected,
+  but the change under test does not alter it.
+- Suggested (not decided): do not add 10 / 10b / 11 to the living config; the full 032 config stays unlaunched.
+
+**031 final (job 1765, 200k steps, finished 2026-11-22).** eval_seen PSNR 21.23 (16k) → 21.80 (40k) →
+22.38 (100k) → 22.74 (200k), LPIPS 0.333 → 0.297; eval_unseen **19.08 at 16k, the best of the run**, →
+18.92 (40k) → 18.60 (100k) → 18.33 (200k), LPIPS 0.394 → 0.401. (The 10k inference gave 19.15.) Unseen
+falls monotonically after the first ~15k steps: the model memorizes its 120 training scenes instead
+of learning transferable reconstruction.
+
+---
+
+## 2026-11-24 · 034 — live image features: DINOv3 ConvNeXt-T on each point's reference view (10-scene screen)
+
+**Change vs 033s fz1000** (Utonia-tiny, PCA normals, camera_ground up; job 1904): the
+image stream no longer reads the stored 104-d EDGS RoMa/DINO blocks (`input.features=[rgb]`,
+nothing loaded from `features.npz`'s `feat`). Instead (`input.image_source=convnext`):
+
+- Each point keeps its EDGS reference view and pixel (`ref_cam` → parser index, `ref_uv`),
+  carried as 3 extra fp16 columns of `feat` and split off before the model.
+- Per micro-batch: the distinct reference views of the forward's points (~165–185 of the
+  scene's views) minus the step's 32 target views are read from the scene's JPEG package
+  (`$WORK/datasets/dl3dv_mm`, q95, `jobs/dl3dv_convert/convert_scene.py`), decoded on the
+  GPU (nvjpeg) and encoded by DINOv3 ConvNeXt-T stem + stages 1–2 (pretrained distilled,
+  1.24M params; RF 76 / 224 px). Per point, bilinear at `ref_uv`: [RGB | LN(stride 4, 96) |
+  LN(stride 8, 192)] = 291 ch + a 'no view' flag (points whose reference view is a target:
+  zeros, no target-pixel leak). Chunks of 32 views, each one gradient checkpoint.
+- ConvNeXt on AdamW at LR × 0.1, frozen for the first 1000 steps. Image MLP 1 + 292 → 128 → 128.
+- Code: `models/image_encoder.py`; hooks in `core/trainer.py` (`_image_features`,
+  `_split_ref`, optimizer group, freeze), `core/trainer_dl3dv.py` (ref columns),
+  `data/edgs_points.py` (config, ref outputs). Submit: `jobs/ffgsplat_034_small_submit.sh`.
+
+**Cost (smoke tests 2072 / 2073, 3g.71gb):** frozen ~4.8 s/step, trainable ~9–10 s/step
+(033s: ~2–3 s), ~19 GB reserved. The run (job 2074) is on a full H200 (frozen ~3–5 s/step).
+
+**Run:** job 2074, `034s_cnxt_s12_lr0.1fz1000_uto_tiny_u1_upcg_dl3dv10seen_acc2x1_lr4e-4_20000`.
+Results: pending (compare with 033s fz1000 eval_seen / eval_unseen, best and final).
+
+Runs on 2 full H200s, 1 scene per GPU (= 033s's 2 scenes per update): job 2075 (widths as above,
+`..._acc1x2_...`) and job 2077, **balanced wide** (`BAL=1`, `..._bal384`): image MLP 293 → 512 →
+512 → 384 (`input.image_stream_out`, new), geometry Utonia hypercolumn 256 + skip 128 = 384, head
+MLP 768 → 512, so both streams enter the head at the same width (~41 GB reserved per GPU).
+
+
+**034s results (2075 narrow / 2077 bal384 vs 033s fz1000, 20k steps, 10 seen / 13 unseen):** seen PSNR
+23.58 / **24.33** vs 22.88 (LPIPS 0.283 / 0.258 vs 0.295); unseen 17.65 / 17.65 vs **17.96** (LPIPS 0.428 /
+0.424 vs 0.405), 3 of 13 unseen scenes better than 033s; at 2k the three tie on unseen (18.34 / 18.20 /
+18.33). Live ConvNeXt fits the training scenes better and overfits faster; the balanced wider head adds
+only seen PSNR. Stream ablation 20k (unseen): no image 14.3 / 14.1, no point 12.3 / 11.7 (033s: 10.7 /
+11.5): both streams used. Step time 2.7 / 2.9 s vs 3.1.
+
+**034f (job 2083, 2026-11-25):** 2077's bal384 model from scratch on the 120 train scenes with 031's
+setup: 4 x full H200 x accum 2 (8 scenes / update), LR 5.5e-4 (encoders x 0.1, frozen 1000 steps),
+60k steps (= 2077's ~4k samples per scene), eval every 4000, ablation every 20k, image chunk 32.
+`jobs/ffgsplat_034_full_submit.sh`, 64 CPUs / 256G (smoke 2082: 115 GiB peak RSS, 9 GiB points per rank,
+41 GB GPU reserved, 2.9 s/step frozen, startup ~4 min). Reference: 031 best unseen 19.08 (16k).
+
+Predictions (written 2026-11-25, before any eval; checked by `jobs/tools/034f_compare.py`):
+| metric | 031 same step | predicted |
+|---|---|---|
+| unseen PSNR best | 19.08 (16k) | 18.9 – 19.5, peak later (20k–40k) |
+| unseen PSNR 60k | 18.79 | 18.8 – 19.3 |
+| unseen LPIPS 60k | 0.393 | 0.38 – 0.40 |
+| seen PSNR 60k | 22.01 | 22.5 – 23.5 |
+| seen LPIPS 60k | 0.312 | 0.27 – 0.30 |
+- seen clearly above 031 (~+1 dB, capacity); unseen about even with 031, ~50 % chance to beat 19.08;
+- unseen declines after its peak more slowly than 031's;
+- stream ablation: zeroing the image stream costs less on unseen than on seen;
+- step time unfrozen ~5.8 s (> 7 s = over 5 days); fail signal: unseen < 18.7 at 16k.
+Results: pending.
+
+---
+
+## 2026-11-26 · DL3DV-1K: image packages + EDGS points for 979 scenes (data prep, no training)
+
+**Set:** DL3DV-1K (960P batch 1K, benchmark scenes excluded), 981 scenes → **979**:
+7103edc1 excluded (480 × 270), 48aaed5a dropped (COLMAP frames 385–394 have camera
+centres ~1e16; only such scene, scan in `datasets/dl3dv_1k_mm/pose_outliers.json`).
+Split `data/splits/dl3dv_1k.json`: all 979 in `train`, no eval scenes, environment /
+category "unknown" (no labels in the 1K metadata).
+
+**How it differs from the 133 benchmark scenes that 034f (2083) trains on:**
+
+| | 133 benchmark (2083) | 1K |
+|---|---|---|
+| source images | `datasets/dl3dv/<h>/gaussian_splat/images_4`, PNG, already undistorted by DL3DV | `datasets/dl3dv_1k/<h>/gaussian_splat/images_4`, PNG 960 × 540, **still distorted** (OPENCV) |
+| cameras | PINHOLE, principal point as given (e.g. cy 270.13) | undistorted by us, principal point forced to the centre (`centered_undistort_K`, alpha 0, no crop, focal +~0.9 %) |
+| JPEG package | `datasets/dl3dv_mm` (8.3 G), q95, no remap | `datasets/dl3dv_1k_mm` (54 G), q95, **undistorted** frames |
+| EDGS | `edgs_feat_dl3dv_sky_cplx_v2_trim`: v2_trim + RoMa/DINO features (`--feat_native --pca_basis`) | `edgs_1k_slim`: **same v2_trim settings** but `--no_features --slim_ply` (x, y, z, f_dc, opacity only) |
+| depth / complexity | DA3MONO-LARGE, delentropy k32 s4 (kept on disk) | same, computed on a temporary undistorted copy, then deleted |
+| DA3 point check | t08-16 | t08-16, `--slim` (`keep` only, no `clean.ply`) |
+| normals | `normals_033_up` (033_normals, PCA, camera_ground) | `normals_1k_up`, same script / settings |
+
+- The 1K points can't be used with the stored-feature input (`input.features` with RoMa/DINO
+  blocks), only with `input.features=[rgb]` + `input.image_source=convnext` (as in 034).
+- `trainer_dl3dv.py`: the feature basis is only needed when feature blocks are on, so slim
+  1K scenes can be mixed with the 133.
+
+**Pipeline** (`$WORK/jobs/dl3dv_convert/`, `$WORK/jobs/dl3dv1k_points/`):
+
+1. `convert_1k.slurm` → `convert_scene.py` (package) + `018_colmap_to_json.py` + `check_pkg.py --cpu`.
+2. `check_1k_gpu.slurm` → `check_pkg.py --gpu` (trainer's `_image_pkg` + nvjpeg on every frame).
+3. `process_scenes.slurm` → `process_scene.sh`: export undistorted copy → DA3 → delentropy →
+   EDGS slim → DA3 check. 12 jobs on MIG slices (2205–2216), plus retry 2218.
+4. `pilot_verify.slurm` (2217): normals for every scene, then the trainer's loader on every
+   scene, then `report.py`.
+
+**Fixes found along the way:**
+
+- **Principal point:** the first pilot had a reprojection error of 1.9–2.4 px (benchmark ~0.8 px)
+  because the undistorted principal point was ~2 px off-centre, and EDGS assumes it centred.
+  - Fixed with `centered_undistort_K` in both `data/datasets/colmap.py` and the converter.
+  - The Parser no longer crops after undistortion (`ParserConfig.undistort_crop=False`, the
+    default). This has no effect on the PINHOLE benchmark scenes.
+- **`colmap.json`** was missing, so the loader failed; it is now written in the conversion step.
+- **EDGS `corr_init.py`:** k-means returned 179 camera clusters instead of 180 on scenes with
+  near-duplicate poses (02edaedb, 02881907). The loop now runs over the clusters actually
+  returned, which gives identical output elsewhere.
+- **Package checks:**
+  - The GPU check now judges by mean difference (> 3 levels) instead of max-pixel difference;
+    nvjpeg and libjpeg differ by up to 74 levels on single pixels, ~0.33 on average.
+  - 4 fine-texture scenes (e8b9171c, 67a3df27, c098e7ee, 10e39f37) reach only 34.9–37.9 dB
+    against the PNGs at q95 (< 38). Accepted.
+  - The converter hung once (e3c1102f); that scene was rebuilt.
+
+**Result (report of job 2217, 2026-11-26 12:26):**
+
+- **Loader:** 979 / 979 scenes OK.
+- **Packages:** 975 pass every check; the other 4 are the low-PSNR scenes above, accepted.
+- **Reprojection error at load:** median 0.57 px, p95 1.08, max 1.9 (f5d7c37d); 75 scenes are
+  above 1 px. The benchmark is ~0.8 px.
+- **Points kept by the DA3 check:** median 56 %, p5 26 %, p95 79 % (133: 59.6 / 26.8 / 82.0).
+  - 56 scenes are below the benchmark's p5.
+  - Lowest: fbb7b6b3 7 %, 7919a94a 10 %, 53df39a4 11 %, eb4dd961 12 %.
+- **DA3 alignment error:** median 0.035, p95 0.148.
+  - Worst: fbb7b6b3 0.74, 7919a94a 0.52, c84c7dd4 0.46, b45c04e8 0.34, ba8cdeaf 0.32.
+  - These are candidates for an exclusion list.
+- **Points per forward:** median 2.47 M (0.36–4.34 M).
+- **Time per scene:** ~424 s, of which EDGS 355 s; ~9.5 h for the whole set on 12 slices.
+- **Disk:** points 188 G + DA3 check 4.3 G + normals 14 G + packages 54 G. The source PNGs
+  (`datasets/dl3dv_1k`) are 309 G.
+
+**Open before training on 1K:**
+
+- **Done 2026-11-26: `data.image_source=pkg`** (default `png`). Training targets and eval
+  ground truth both come from the q95 package (`input.image_pkg_dir`), decoded with nvjpeg
+  on the GPU; the loader workers read no image (`DatasetConfig.load_images=False`,
+  `Trainer._batch_pixels`). Check `jobs/tools/check_image_source.py` (job 2222, one 133 and one
+  1K scene, 32 train + 32 val views): K, c2w and size identical to the PNG path; package vs
+  PNG 42.3–43.5 dB (133) / 44.0–44.9 dB (1K), mean |diff| 1.0–1.2 levels; 32 views in ~30 ms
+  on the GPU vs ~0.55 s in a PNG worker. Found on the way: `Parser.imsize_dict` can be 1 px
+  short (959 × 539 on 032dee9f, int() of a float ratio), so the package path uses
+  `Parser.image_hw` (the files' size). Evals with `pkg` are against the JPEGs, so not directly
+  comparable to the PNG numbers of 2083 and earlier.
+- Previously (before `image_source=pkg`), training targets came from PNG, for the 133 too, 2083 included:
+  - `Dataset.__getitem__` in `colmap.py` reads with `imageio` in the loader workers.
+  - The JPEG packages feed only the ConvNeXt reference views (`Trainer._image_features`).
+  - For 1K this is worse: each target costs a PNG read (~12 ms) plus a `cv2.remap`
+    undistortion (~5 ms) on the CPU.
+  - Reading targets from the already-undistorted packages (nvjpeg on the GPU) would remove
+    both, and the 309 G of PNGs would then only be needed for re-processing.
+  - Cost: targets become q95 JPEGs (~41–45 dB against the PNGs; 35–38 dB on the 4
+    fine-texture scenes). Eval should stay on PNG for comparability.
+- **Environment labels:** the 1K scenes have none, so every scene gets the unbounded 1.25 M
+  points-per-forward budget.
+- **One dataset root:** `DL3DVConfig` reads a single root, so training on 1K with eval on the
+  133 needs a change.
+
+---
+
+## 2026-11-27 · 034f overfitting analysis (no training) + 036 balanced config (implemented, not launched)
+
+**Question**: 034f's unseen PSNR peaks at 12k and falls while seen keeps rising: where does it
+overfit, and what limits the unseen scenes?
+
+**Analysis** (`scripts/analysis/overfit_034f.py`, jobs 2255-2257 on MIG slices, results
+`experiments/overfit_034f/`; 10 seen + 13 unseen scenes, checkpoints 5k..40k, EARLY = 10k, BASE = 40k;
+means below over 22 scenes, ff592398's TTO finished after the table):
+- **Trajectory**: unseen 19.38 (5k) → 19.17 (40k), best at the first checkpoint; seen 21.58 → 23.11.
+  All 13 unseen scenes fall from their peak (−0.1 … −1.0 dB).
+- **Ceiling (test-time optimisation of the Gaussians from BASE's prediction on the scene's train
+  views, 0.8 L1 + 0.2 SSIM, no densification)**: unseen 19.17 → 23.94 (300 steps) → 25.46 (3000);
+  seen 23.11 → 24.39 → 24.99. The unseen scenes' own points support ~25.5 dB: the network, not
+  the point set, is the bottleneck (seen is within ~1.9 dB of its ceiling).
+- **Error split at BASE**: holes (alpha < 0.5) 0.3 % of the unseen squared error; sky 15 % of the
+  error on 9 % of the pixels; the rest is scene content.
+- **Rollback / transplant of single module groups between EARLY and BASE**: every rollback lowers
+  unseen (best: offset_head −0.03); head_mlp / utonia_decoder / image_mlp break the model (−3 … −5 dB).
+  The modules are co-adapted: memorisation is not located in one of them. Pretrained ConvNeXt or
+  Utonia encoder put back: −4.5 / −4.7 dB unseen.
+- **Drift EARLY→BASE (‖Δ‖/‖w‖)**: head_mlp 0.55, image_mlp 0.52, head 0.35, utonia_decoder 0.34,
+  utonia_encoder 0.23, convnext 0.06.
+- **Gaussians**: 52 % (seen) / 58 % (unseen) of the scene Gaussians have opacity < 0.05; scale p95
+  grows 0.062 → 0.080 (seen). Training log: scale_num_big 84k → 104k per forward, scale_max at the
+  0.4 cap, offset_sat_frac 0.06 % → 0.6 %, grad_norm ~0.4 (the global clip at 1.0 is rarely active),
+  weight decay 1e-9.
+- Stream ablation (trainer, unseen): no image 13.4 (20k) → 11.6 (40k); no point 9.2 → 9.2.
+
+**036 balanced config** (all new options, off by default; `jobs/ffgsplat_036_bal_submit.sh` = the living
+config of this line, base 034f + a CHANGES block; from scratch on the 120 scenes):
+
+| setting | 034f | 036 |
+|---|---|---|
+| output head | one Linear, 56 outputs | `head.split`: one Linear per type, own optimizer group |
+| LR × (scales / quats / opacities / sh0 / shN / offsets) | 1 / 1 / 1 / 1 / 1 / 1 | 2 / 0.5 / 3 / 1 / 0.25 / 2 (`optimizer.head_lr_mult`) |
+| shN gradient into the shared features | unlimited | ≤ sh0's (`head.shn_trunk_cap`) |
+| grad clip 1.0 | global | per optimizer group (`optimizer.grad_clip_per_group`) |
+| offset bound | 3 voxels | max(3 voxels, 8 % of the distance to the reference camera); sky 3 voxels (`head.offset_bound_frac`) |
+| init opacity | 0.1 | 0.25 |
+| scale | constant init 0.01 | `head.scale_ref=knn` + `input.scale_ref_feature` (032's) |
+| weight decay, head_mlp / image_mlp weights | 1e-9 | 0.005 (`optimizer.fusion_weight_decay`) |
+| sky box | sky sphere points + sky flag | none (`input.sky=false`) |
+
+Before the first run: `jobs/prep_036_nosky.slurm` (CPU) remakes the PCA normals and the kNN scales for
+the points without the sky rows, in 034's up-aligned frame (`experiments/normals_036_nosky`,
+`experiments/knn_scale_ref_036_nosky`); the loader's count / checksum check rejects 033's and 032's files.
+
+New logs: `train/gradnorm/<group>`, `train/trunk_grad/<output group>` (gradient norm into the shared
+features), `train/shn_trunk_scale`, `train/shn_weight_norm`, `train/offset_bound_mean`,
+`train/offset_bound_used`. With Utonia, `input.scale_ref_feature` now reaches the model (image stream,
+before the sky flag); before it was dropped by `_utonia_input`.
+
+Caveats: 032 found kNN scale ref −0.14 dB on unseen and init opacity 0.25 without effect (10-scene
+screens, LitePT); kept here by decision. Without the sky box eval renders over black, so sky pixels
+count as error: PSNR on the unbounded scenes is not comparable with 034f's (bounded scenes are).
+Nine changes at once: a result cannot be attributed to
+one of them (the per-group logs show which group's behaviour changed). Code untested (no job run
+yet). Viewer / analysis scripts that call the model directly do not pass `offset_bound` yet.
+
+10-scene screen first (decided 2026-11-28): `SMALL=1 bash jobs/ffgsplat_036_bal_submit.sh` = job 2077's
+recipe (034s bal384: train on the 10 eval_seen, 20k steps, eval every 2000, 2 full H200 x 1 scene, LR 4e-4;
+`SLICE=1` for one 3g.71gb slice x accum 2), prep with `SMALL=1 sbatch jobs/prep_036_nosky.slurm` (23 scenes).
+Baseline 2077, bounded scenes only (sky): unseen 17.97 (2k) → 17.54 (10k) → 17.27 (20k); seen 21.97 → 24.25
+→ 24.81. `DRY=1` prints the run name and settings without submitting.
+
+1K setup: `FULL1K=1 bash jobs/ffgsplat_036_bal_submit.sh` = 034k's data (1099 train scenes: 120 benchmark
++ 979 DL3DV-1K; merged roots, `data/splits/dl3dv_1k133.json`, scene cache built at the first start for
+this config's key) with 034f's update (4 x H200 x accum 2, LR 5.5e-4, 60k), run name `036k_…_dl3dv1k133`;
+prep with `FULL1K=1 sbatch --time=24:00:00 jobs/prep_036_nosky.slurm` (1112 scenes; existing files skipped).
+
+Decision point: eval_unseen at 20k vs 034f's 19.35 / 19.42 / 19.43 / 19.40 / 19.32 (4k … 20k); because
+of the sky, compare the bounded-scene means (034f prints "bounded PSNR" per eval).
+Results: pending (not launched).
+
+---
+
+## 2026-11-28 · 036s — first 10-scene run (job 2272) + change 10 (Utonia grid 0.04) + change 11 (perceptual loss, off)
+
+**Change 10, Utonia token grid 0.01 → 0.04** (`backbone.grid_size`, `UTONIA_GRID` in
+`jobs/ffgsplat_036_bal_submit.sh`). Coordinates keep their scale; only Utonia's voxelisation changes
+(stages 0.04 … 0.64). Medians over 133 scenes: 142k voxels at stage 1 instead of 601k (~7 points per
+voxel), stage 4 sees 3.4 attention patches instead of 52, stage 5 is under one patch (global attention).
+`trainer.point_grid_size` stays 0.01.
+
+**Prep:** normals + kNN scales without sky rows for all 1112 scenes (`jobs/prep_036_nosky.slurm`,
+`experiments/normals_036_nosky`, `experiments/knn_scale_ref_036_nosky`).
+
+**Smoke test (job 2271, 10 steps, one 3g.71gb slice):** passed. 36 GB reserved, 4.5 s/step with frozen
+encoders, 63k–144k Utonia voxels, offset bound mean 0.10–0.15, opacity 0.25 → 0.12 within 10 steps,
+offset-head gradient norm 0.97 at step 10 (clip is 1.0). One earlier attempt (2270) failed with a
+normals/points checksum mismatch on scene 1de58be5 that did not reproduce; the error now prints both
+checksums.
+
+**Run (job 2272):** `SMALL=1 SLICE=1`: 10 eval_seen scenes, one 3g.71gb slice, accum 2, LR 4e-4, 20k
+steps, eval every 2000, changes 1–10 on. Baseline = job 2077 (034s bal384, same scenes and steps, with
+sky): unseen 18.20 (2k) → 17.65 (20k), seen 24.33 at 20k.
+
+**Sky caveat (corrects the 2026-11-27 entry):** bounded scenes are NOT comparable with sky runs either.
+The sky sphere covered 5–7 % of the pixels in bounded scenes (windows, far background), 10–14 % in
+unbounded ones. If those pixels render empty (8.8 dB, as in the 029 analysis), the estimated PSNR cost
+is −2.0 / −2.4 dB unseen (bounded / unbounded) and −3.8 / −6.0 dB seen. So 2272's raw PSNR is expected
+around 16.0–16.3 unseen and 17.6–18.5 seen even if the scheme changes nothing. To judge the scheme:
+curve shape (does unseen still fall after the first eval), the new monitors, and a PSNR over non-sky
+pixels with the same mask for both runs (not implemented yet).
+
+Results: pending (job 2272 running).
+
+**Change 11, VGG-19 perceptual loss (implemented, OFF, untested).** ReSplat (cvg/resplat) trains with
+L1 (weight 1.0; its config calls it `mse`) + 0.5 × a VGG-19 perceptual loss (L1 on the image and on
+five VGG-19 feature layers, MatConvNet weights, average pooling; not LPIPS), no SSIM and no Gaussian
+regularisers; its depth-smoothness term (0.01) is only used in its init stage. Ported as
+`models/perceptual_loss.py`; `trainer.perceptual_lambda` (default 0 = off, network not built),
+`trainer.perceptual_half_res`, `trainer.perceptual_weights` (default: the `.mat` in
+`GitHub/resplat/pretrained`). Added on top of our loss: 0.8 L1 + 0.2 SSIM + λ × perceptual, logged as
+`train/perceptual`. In the 036 config: `PERC_LAMBDA=0.5` turns it on (adds `_perc0.5` to the run
+name), `PERC_HALF=true` for half resolution. Before the first use: the `.mat` needs scipy to read; if
+the image has none, convert once with `python -m models.perceptual_loss <in.mat> <out.pt>` in the
+resplat venv. Cost estimate (not measured): 50–100 ms and 2–3 GB per rendered view at 960×540.
+
+> **REMINDER (2026-11-28, from the user): turn the perceptual loss ON in the runs after 2272**
+> (`PERC_LAMBDA=0.5`). It is off only so that 2272 stays a clean test of changes 1–10. Check this
+> before every new launch.
+
+## 2026-11-28 · 036k — 036 balanced on DL3DV-1K + benchmark (job 2279, 4 x H200) + scene cache + speed bench
+
+**Launch.** 2083 (034f, 120 scenes) cancelled at step 56,885 / 60,000 (curve flat: last 10k steps
+seen 23.29 -> 23.34, unseen 19.11 -> 19.09; last checkpoint `step_054999.pt`; 2084's comparison report
+in `experiments/034f_compare/report.md`). 036k = `FULL1K=1 CPUS=48 MEM=256G EVAL_EVERY=1000
+SAVE_EVERY=1000 bash jobs/ffgsplat_036_bal_submit.sh`: changes 1–10 of 036 (as 2272), 1099 train
+scenes (120 benchmark + 979 DL3DV-1K, `data/splits/dl3dv_1k133.json`, merged symlink roots), eval on
+the same 10 eval_seen + 13 eval_unseen every 1000 steps, checkpoint every 1000, 4 x H200 x accum 2
+(8 scenes x 32 views per update), LR 5.5e-4, 60k, both encoders frozen 1000 steps. **Perceptual loss
+OFF** (change 11; the user launched it "as it is" after the reminder). No sky: PSNR is not comparable
+with 2083 / 034f; compare with 2272 (same scheme, 10 scenes). A first launch (2278) was cancelled
+after 78 s by the user to raise the eval frequency.
+
+**Scene cache (new, `dl3dv.cache_dir`, `core/trainer_dl3dv.py`).** Startup with 1112 scenes took
+~40 min (Parsers + points built in 12 GIL-bound threads). Now each scene's Parser and final points
+are written once to `experiments/scene_cache/<config hash>/<scene>` (built in fork processes, the
+ranks split the scenes; `scripts/035_build_scene_cache.py` for a CPU prebuild) and read back with the
+points memory-mapped (shared page cache, not one copy per rank). 1112 scenes: build 87 s on 96 CPUs
+(034k key) / 214 s in-job (036k key, 2 ranks x 16 procs), read 20 s. Checked identical to the old
+loader on 5 scenes (points, eval subsets, cameras, K, scene scalars). `CACHE_VERSION` must be bumped
+by hand when the loading code changes what it makes.
+
+**Smoke tests (3g slices, gloo).** 2273 (frozen), 2274 (encoders from step 0: 41.5 GB / slice),
+2277 (current code, 48 CPUs / 256 GB, unfreeze at step 10: peak RSS 68 GB, ~5.5 cores used). All OK.
+2279 frozen steps: 2.6–2.9 s on 4 x H200 (2083: 3.1 s).
+
+**Speed bench (`scripts/036_speed_bench.py`, jobs 2275 / 2276, one 3g slice, 2 micro-batches).**
+Baseline 8.4 s / step: ConvNeXt backward ~5 s, ConvNeXt forward 1.2 s, render + loss 0.8 s, Utonia +
+head fwd/bwd ~1.2 s. Same-gradient options give almost nothing: 8 views per rasterization call
+1.03x, channels_last / cudnn benchmark / chunk 64 ~0, bf16 slower (11.6 s) and gradients 5.6 % off;
+no grad checkpointing OOMs even estimated on a full H200 (~105 GB extra). The only lever is ConvNeXt
+training: every 2 steps 1.4x, every 4 steps 1.8x, frozen 2.5x (Utonia frozen: no gain). Resolution
+options were dropped (user: do not change the resolution). New switches (defaults = old behaviour):
+`trainer.time_sections`, `trainer.render_views_per_call`, `input.image_encoder_every`,
+`backbone.update_every`, `input.image_encoder_checkpoint / _channels_last / _compile / _input_scale`,
+`trainer.low_res_until`, `trainer.cudnn_benchmark`; the frozen ConvNeXt now runs without a graph.
+036k uses none of them.
+
+**Predictions (2026-11-28, before the first eval).** Anchor: 2083 (034f, 120 scenes, with sky) minus
+the 036 offset measured on the 10-scene recipe (2272 vs 2077 at 2k / 4k: unseen -0.92 / -1.00 dB,
+bounded unseen -0.50 / -0.71, seen -0.60 / -0.34, unseen LPIPS +0.028 / +0.027), i.e. "036 at 120
+scenes" ~ unseen 18.35 at 4k, 18.45 at 12k; then +0.0 to +0.8 dB from 120 -> 1099 scenes (10 -> 120 gave
++1.2 with the same model, assumed diminishing). Visits per scene by 60k: ~440 (2083 peaked at ~800).
+
+| metric | prediction |
+|---|---|
+| unseen PSNR at 4k | 18.2 – 18.6 |
+| unseen PSNR at 12k | 18.4 – 18.9 |
+| unseen PSNR best | 18.7 – 19.4, reached after 30k (most likely in the last third) |
+| unseen PSNR at 60k | within 0.15 dB of its best (no decline: the main prediction) |
+| unseen bounded PSNR best | 19.0 – 19.6 (2083: 19.51) |
+| unseen LPIPS best | 0.37 – 0.40 (2083: 0.366) |
+| seen PSNR at 60k | 21.2 – 22.2 (2083: 23.34; less repetition per scene) |
+| seen - unseen gap at 60k | 2.5 – 3.5 dB (2083: 4.2) |
+| step time | frozen 2.1–2.2 s (measured); trainable 4.5 – 5.5 s; ~3.6 days incl. 60 evals |
+| job RAM | 120 – 190 GB (limit 256) |
+
+Fail signal: unseen peaks before 20k and is > 0.2 dB below its peak by 30k -> data is not the
+bottleneck. Caveat: no 036 run on 120 scenes exists, so data and scheme are not separated; only
+13 unseen scenes (noisy, ~0.1 dB).
+
+**Interim (2026-11-29, step 15k, 20.7 h).** 4.96 s / step incl. evals (end ~Dec 2). Unseen PSNR
+18.02 (1k) -> 19.10 (2k) -> 19.38 (4k) -> 19.53 (8k) -> 19.63 (11k) -> 19.60 (15k): above every
+prediction so far (4k: 18.2–18.6 predicted; 12k: 18.4–18.9 predicted, got 19.60; "best" 18.7–19.4
+already exceeded) and above 2083's best (19.43 with sky) without sky; bounded unseen 19.68–19.75 vs
+2083's 19.51. Gain slowing: +0.43 dB 2k->8k, +0.10 8k->14k, flat 11k–15k (19.60–19.63), no decline;
+unseen LPIPS still improving (0.376 at 9k -> 0.371). All 13 unseen scenes up since 1k (+0.8 to +2.5).
+Seen 19.24 -> 20.67, still rising (+0.40 over 9k->15k); seen - unseen gap 0.14 (2k) -> 1.07 (15k);
+train (mostly 1K scenes) - unseen +0.35 (was -0.83 at 1k). ~109 visits per scene so far. On the 12
+scenes of the ReSplat comparison: 19.42 vs ReSplat feed-forward 23.21 (-3.8 dB; 2083 best: -4.0).
+
+**Status (2026-12-02, step 52.5k, LR already 3e-5).** Unseen PSNR 19.71 (20k) -> 19.70 (30k) -> 19.78
+(40k) -> 19.78 (50k) -> 19.77 (52k): flat since ~20k (±0.08 dB over 32k steps), no decline. Seen 21.48
+(52k), gap 1.72 dB (predicted 2.5–3.5 at 60k: lower). Against the predictions: unseen best 19.78 above
+the 18.7–19.4 range; seen within 21.2–22.2. Viewer of step 46999: `viewers/infer_036k` (entry below).
+Planned: cancel before 60k to free the 4 H200 for 037kb (needs the user's go; last checkpoint kept).
+
+## Reference · ReSplat on our test frames (run 2026-11-23, logged 2026-11-28)
+
+`experiments/resplat/ours_protocol_ctx32/report.md` (was missing from this log): pretrained ReSplat
+(cvg/resplat, DL3DV 512x960), targets = our test split (every 8th COLMAP frame, 39–55 per scene),
+context = 32 frames spread over the scene; scored on the 512x960 centre crop (ours on 540x960).
+22 of our 23 eval scenes (07d9f972 is not in ReSplat's set). Feed-forward only (refine 0):
+
+| scenes | ReSplat refine 0 PSNR / LPIPS | refine 4 | 2083 (034f) at 12k | 2083 at 56k |
+|---|---|---|---|---|
+| seen (10) | 23.56 / 0.217 | 24.96 / 0.194 | 22.30 / 0.300 | 23.34 / 0.279 |
+| unseen (12) | 23.21 / 0.241 | 24.44 / 0.217 | 19.21 / 0.377 | 18.85 / 0.378 |
+
+So on seen scenes 2083 is within 0.2 dB of feed-forward ReSplat (but trained on those scenes); on
+unseen scenes it is 4.0 dB behind (best 2083 checkpoint) with a much worse LPIPS. ReSplat's official
+benchmark protocol (first 60 frames, 8 ctx / 8 interleaved targets, `dl3dv960_ctx8_tgt8_refine4`)
+gives 26.5 / 28.0 on the same scene groups: not comparable with ours. 036 runs have no sky, so their
+PSNR against ReSplat (which renders the sky) is biased low.
+
+## 2026-11-29 · 037 — image-level augmentation (implemented, not trained) + augmentation viewer
+
+**Why.** Each scene's input is a fixed pool (its EDGS points, colours, reference views / pixels); the
+random point subset (median 52 % per forward) and the 3D similarity augmentation only thin / move
+it. 2279's seen - unseen gap opens slowly (0.14 -> 1.07 dB by 15k). Goal: make every visit look
+different photometrically.
+
+**What.** `data/image_augment.py`, config section `augment_image.*` (own top-level section: the DL3DV
+scene-cache key is unchanged, checked). One global per-pixel colour draw per micro-batch, applied
+identically to the point RGB (P), the reference views (I) and the targets (T): exposure (linear
+light), white balance, gamma, contrast about a fixed 0.5 pivot, saturation, hue (YIQ), grayscale,
+channel swap. Per reference view (I only): exposure / WB jitter, blur, noise, cutout (1–3 boxes of
+0.5–3 % of the view each, ~50x50 to ~125x125 px at 960x540; first version up to 25 %, made smaller
+at the user's request), JPEG re-compression. (An in-plane rotation of the reference views with remapped uv was implemented, then
+dropped the same day at the user's request: no rotation / roll / zoom.) All random draws
+happen before the encoder (ConvNeXt's gradient checkpoints recompute identically); train only (eval /
+ablation evals get no `aug`). No zoom / crop / target roll (user: no resolution changes). Presets
+`A` (global photometric + per-view exposure jitter) and `B` (A + blur, noise, cutout, JPEG); `AUG_IMG=A|B` in `jobs/ffgsplat_036_bal_submit.sh`.
+
+**Checks** (`scripts/037_test_image_augment.py`, 2279 step 15k weights, 3g slice, final version
+without rotation): all pass. Zero strength = identity (colour function, views, encoder features);
+P / I consistency |sampled RGB at uv - point RGB| 0.0338 with the global colour draw vs 0.0427 without
+(another random scene than the first run's 0.0177 / 0.0208); micro-batch loss off / A / B 0.1697 /
+0.1839 / 0.1975 (PSNR 18.01 / 17.33 / 16.70 for a model not trained with it), finite gradients. Cost:
+preset B on 180 reference views 0.29 s per micro-batch (~+0.6 s on a ~5 s step); A is colour only.
+
+**Viewer.** `scripts/037_augment_viewer.py` (viser), `jobs/augment_viewer.slurm` (2g slice, port 8090,
+newest 2279 checkpoint): per micro-batch of a scene (23 eval + 30 DL3DV-1K scenes), points in 3D
+coloured by raw / augmented RGB / ConvNeXt stage-1 or stage-2 PCA (no aug / aug) / feature change /
+reference view, reference + target cameras, reference view original | augmented with both feature
+maps (PCA fitted without augmentation) and |dF| (viridis), target original | augmented; preset, every
+field, seed. Uses the trainer's own code paths. Not trained yet: A / B screens need a go.
+
+## 2026-11-29 · 038 — full-resolution stem of the image stream (implemented, not trained) + field-of-view viewer
+
+**Why (user).** Per point the image stream has RGB at the pixel, stage 1 (stride 4) and stage 2
+(stride 8), but no full-resolution feature. Like a U-Net skip, a small conv stem at stride 1 (no
+downsampling) is passed straight to the last layer: its map is sampled at the point's exact pixel
+and concatenated with the stage-1 / stage-2 features, which already carry the context. No decoder,
+no upsampling of the stage maps.
+
+**Field-of-view viewer first** (`scripts/038_rf_viewer.py`, `jobs/rf_viewer.slurm`, port 8091): per
+picked point the reference view with 1 px / 5x5 / 76 / 224 px boxes and crops, the effective receptive
+field |dF/dI| of stage 1 / stage 2, the point's track over all views (visibility = 20th-percentile depth
+per 1/4-res cell of the scene's points, 3 % tolerance; a plain minimum failed: stray points occlude
+everything) and its pixel colour vs viewing angle. First point (032dee9f, a column): effective RF
+(square holding 50 % / 90 % of |dF/dI|) stage 1 12 / 30 px, stage 2 54 / 114 px (theoretical 76 /
+224); visible in 129 of 319 views (114 train, 15 eval) over 0–35 deg from the reference direction;
+luma 0.41–0.89 across them (part may be visibility errors: check the tiles).
+
+**What** (`models/image_encoder.py` `FullResStem`, flags `input.image_encoder_fullres` /
+`_fullres_ch` (32, default since 2026-11-30: user) / `_fullres_depth` (2) / `_fullres_norm` (true), `FULLRES=1` = change 13 in
+`jobs/ffgsplat_036_bal_submit.sh` (`FULLRES_CH`, `FULLRES_DEPTH`, `FULLRES_NORM`), run tag `_fullres32`):
+conv3x3(3->ch) GELU conv3x3(ch->ch) at stride 1 on the full-resolution normalised view (5x5 px
+receptive field), sampled at the point's pixel, then a per-point LayerNorm over the ch channels whose
+gain starts at 0, appended after the 291 channels (before the no-view flag): 291 + ch + flag. The
+LayerNorm puts the stem's channels at unit scale like the stages' LN-ed 288 (raw, they start at 0
+and stay small next to them); its zero gain keeps the level at exactly 0 at init (`_norm=false`: raw,
+last conv zero-init instead). 2,800 parameters at ch 16, 10,208 at ch 32; main AdamW group (not the
+ConvNeXt x0.1 group), trainable during the stages' freeze; the chunk checkpoint also covers it. Off =
+the model before: same modules / state dict, 2279's checkpoints load strictly, cache key unchanged.
+
+**Checks** (`scripts/038_test_fullres.py`, 2279 step 16k config, 3g slice, jobs 2305 raw / 2306-2307 LN
+ch 16 and ch 32): all pass: strict load with the flag off; cache key `ada5d707379f` with and without;
+with it on, the first 291 channels are bit-equal to the flag-off encoder's (same stage weights), the new
+ones exactly 0 at init, every parameter in exactly one optimizer group, the zero-init parameter (LN gain,
+or the last conv when raw) gets a gradient with the stages frozen (step 0) and trainable (step 20000).
+Cost per micro-batch (forward + backward; with the flag on only the stage weights are loaded, the rest
+is random, so the losses differ; run-to-run noise ~0.05 s):
+
+| | stages frozen (step 0) | stages trainable |
+|---|---|---|
+| stem off | 1.84–1.86 s, 36.7 GiB | 4.32–4.36 s, 37.5 GiB |
+| ch 16, raw | 2.54 s, 37.5 GiB | 4.52 s (+5 %), 39.4 GiB |
+| ch 16, LN | 2.53 s, 37.5 GiB | 4.53 s (+5 %), 39.4 GiB (+1.9) |
+| ch 32, LN | 2.83 s, 37.8 GiB | 4.83 s (+11 %), 39.7 GiB (+2.2) |
+
+The LayerNorm is free. With the stages frozen the stem makes the chunk checkpoint necessary, so the
+stage forward runs twice (hence +0.7-1.0 s). For 036k on 4 x H200 roughly 5.0 -> 5.25 (ch 16) / 5.55
+(ch 32) s per step once ConvNeXt trains (scaled, not measured). Not trained yet.
+
+
+**Debug monitors** (2026-11-30, `trainer.log_debug_grads`, off by default; on for new launches of
+`jobs/ffgsplat_036_bal_submit.sh`, `LOG_DEBUG=false` to drop; not in 2313): every 50 steps (`log_debug_every`, `LOG_DEBUG_EVERY`), `fullres/*` =
+the stem's gradient norm (after the all-reduce, before clipping; all, convs, LN), its LN gain |mean| /
+|max| and bias, and the image MLP's first-layer mean column norm per input level (rgb / stage1 / stage2 /
+stem: how much the MLP weighs the stem); `lossgrad/*` = norms of the weighted l1 / ssim / perceptual
+gradients on the render of the first view (autograd.grad to the render only), their cosines and the
+perceptual share of the total. Check: `scripts/038_test_debug_logs.py` (2g slice, 2312's smoke config,
+8 views / 300k points / encoder chunk 8 for memory, fresh weights): all pass; loss identical with the
+monitors on, parameter gradients within gsplat's run-to-run noise (max relative 4.6e-2 vs 3.5e-2 off /
+off: atomics). First reading (random init, one view, half-res bf16 perceptual at 0.5): gradient norms on
+the render l1 6.4e-4, ssim 2.9e-3, perceptual 5.5e-3; perceptual share of the total 0.72; cos(perc,
+l1 + ssim) 0.16, cos(l1, ssim) 0.32.
+---
+
+## 2026-11-30 · 037 run — perceptual loss (half res, bf16) + augmentation A + full-resolution stem, 120 scenes, two 3g slices (jobs 2313 → 2317, done)
+
+**What.** First training run of 036's changes 11-13 together, on the 120 benchmark train scenes
+(`dl3dv_133.json`, eval on the 10 eval_seen + 13 eval_unseen), with 2272's update (2 scenes per update,
+LR 4e-4, 20k steps, encoders frozen 1000 steps):
+`BENCH120=1 SLICE=1 NGPUS=2 GRAD_ACCUM=1 PERC_LAMBDA=0.5 PERC_HALF=true PERC_BF16=true AUG_IMG=A FULLRES=1
+NUM_STEPS=20000 EVAL_EVERY=1000 SAVE_EVERY=1000` in `jobs/ffgsplat_036_bal_submit.sh` (new mode `BENCH120`:
+the 120 scenes through FULL1K's merged roots and scene cache `ada5d707379f`, loads in 2 s). 2 x 3g.71gb
+(gloo), grad accum 1, views per render call 1. Perceptual loss 0.5 (VGG-19) on top of 0.8 L1 + 0.2 SSIM,
+computed on the half-size images with the VGG under bf16 autocast (new `trainer.perceptual_bf16` /
+`PERC_BF16`; the feature differences and the loss stay fp32); augmentation A (global colour on points /
+reference views / targets alike + per-view exposure / WB jitter; no blur / noise / cutout / JPEG); stem
+32 ch + LayerNorm. Run `037_..._fullres32_augA_perc0.5hbf16_..._dl3dv120_acc1x2_lr4e-4_20000`.
+
+**Earlier starts / smoke tests** (30 steps unless noted):
+- 2308: 1 slice, accum 2, augmentation B, perceptual full res fp32, encoders frozen: ~9 s / step, 35 GiB
+  (38.8 reserved), eval of the 23 scenes ~1.5 min.
+- 2309: the same with both encoders trainable from step 0: 11.9-14.5 s / step (mean ~13.3), 37 GiB (40.8
+  reserved), ~16 GB RAM. 2272 (same update, none of the three changes) trains at ~8.3 s / step.
+- 2310 (B, 1 slice, cancelled after step 90 to use A) and 2311 (A, 1 slice, cancelled at start: too slow).
+- 2312: the final setup (2 slices, half-res bf16 perceptual, A), encoders trainable from step 0: 5.3-7.4 s /
+  step (mean ~6.8), 32.8 GiB per rank (38.6 reserved), eval over two ranks fine. ~2x faster than 2309
+  (slices and perceptual settings changed together, not separated). Expected duration ~1.6-1.7 days.
+
+**Caveats.** The other 120-scene runs (019-034f) used 60k steps at 8 scenes per update (2083: 4 x H200),
+so this run is not comparable step for step with 034f, and there is no control run (same recipe without
+the three changes): a difference to 034f cannot be attributed to them.
+
+**Restart.** 2313 stopped after step 1000; 2317 resumed from its `step_000999.pt` with the 038 debug
+monitors on (`fullres/*`, `lossgrad/*`, every 50 steps). Finished 2026-12-01 08:08 (exit 0).
+
+**Results** (13 eval_unseen / 10 eval_seen, PSNR):
+
+| step | 2k | 4k | 6k | 10k | 11k (best unseen) | 20k |
+|---|---|---|---|---|---|---|
+| unseen | 18.46 | 18.79 | 18.89 | 18.85 | **18.89** | 18.82 |
+| seen | 18.93 | 19.85 | 20.29 | 20.83 | — | 21.43 |
+| seen − unseen | 0.47 | 1.06 | 1.40 | 1.98 | — | **2.61** |
+
+Final (20k): unseen 18.82 / SSIM 0.646 / LPIPS 0.372 (bounded 19.24, unbounded 18.33); seen 21.43 /
+0.716 / 0.307.
+
+**Findings.**
+- Unseen is flat from ~4k (18.8-18.9) while seen keeps rising: with 120 scenes (≈333 visits per scene
+  at 2 scenes x 20k) the run memorizes; the three changes add fitting, not generalization.
+- Perceptual loss dominates the loss (share ~0.80); the cosine between its render gradient and L1+SSIM's
+  is ~0.15 (they barely agree). Global grad norm ~1.5; per-group clipping active from ~2k (ConvNeXt
+  group on 38 % of steps, Utonia encoder AdamW 28 %).
+- Full-resolution stem is used: its LayerNorm gain grew 0 → 0.13 mean (max 0.44); image-MLP column
+  norms of the stem channels 1.29 vs 0.91-1.01 for the ConvNeXt stages.
+- Opacity mean 0.105.
+
+---
+
+## 2026-11-30 · 039 — Muon on every weight it can take (tested 2026-12-01; first used in run 2372)
+
+**Why (user).** Muon covered only the hidden Linears (image MLP 2-3, head MLP, Utonia's attention / MLP
+Linears: ~3.9M params); the rest went to AdamW by default, including Utonia's sparse-conv kernels (most
+of its 6.27M AdamW params) and ConvNeXt (1.24M, AdamW at x0.1).
+
+**What** (`optimizer.muon_extend`, off by default; `MUON_EXTEND=1` = change 14 in
+`jobs/ffgsplat_036_bal_submit.sh`, run tag `_muonX`): Muon also on the Utonia hypercolumn projections
+(new), the image MLP's first layer (in fusion_muon, wd 0.005), Utonia's sparse-conv kernels (CPE; group
+`encoder_conv_muon` at muon_lr x backbone.lr_mult), ConvNeXt's pointwise Linears + the stage-2
+downsampling conv (`convnext_muon` at muon_lr x image_encoder_lr_mult), the full-resolution stem's convs
+after the first (`muon_conv`). Conv kernels are orthogonalized as the matrix [out, prod(rest)] (new Muon
+group key `muon_flatten`; before, a >2-D tensor was orthogonalized per trailing 2-D slice, which no group
+used); the layout is checked at build time (spconv [out, k, k, k, in], FILTER_HWIO=False). Stay on
+AdamW: input layers (Utonia embedding, ConvNeXt patchify stem, the stem's first conv), the GS head
+outputs, depthwise convs, norms / gains / biases. Off = the groups as before.
+Check script: `scripts/039_test_muon_extend.py` (groups off = 2317's; every parameter in one group; one
+real step finite with the guard silent; flattened polar factors vs the exact one by SVD).
+
+**Check (2026-12-01, job 2370, 2g.35gb, `jobs/039_test_muon_extend.slurm`: 037's step-19999 config with
+`backbone.name=utonia_small`, 300k points, 8 views; 2369 failed on a missing `PYTHONPATH` entry).**
+10 / 11 PASS: groups with the flag off as in 2317 (AdamW 30 / Muon 0; Utonia AdamW 199 / Muon 74;
+ConvNeXt AdamW 62); flag on, every parameter in exactly one group; + Utonia convs 14 (24.98M), ConvNeXt
+13 (1.18M), stem convs 1 (9.2k); gradients reach all new groups; one optimizer step finite, guard silent
+(peak RMS 0.9997); polar factors orthogonalized (Utonia CPE [432, 11664], ConvNeXt downsampling
+[192, 384], random 5-D tensor: 100 % of directions above the floor in [0.7, 1.3]).
+FAIL: "flattened Muon weights moved by a small step" (relative change min 0, max 6.7e-5). Likely the
+stem's hidden conv: with a freshly built model the stem's LayerNorm gain is 0, so its conv gets a zero
+gradient on the first step (expected, not a bug; not verified by name). Left on AdamW with the flag:
+~0.13M params (biases, norms, input layers, GS head outputs, depthwise convs).
+
+---
+
+## 2026-12-01 · 037k — 037's recipe + Utonia-small + DL3DV-1K (1099 scenes) + Muon on everything (job 2372, running)
+
+**Why.** 037 memorizes its 120 scenes (unseen flat at 18.8 from 4k, gap 2.6 dB at 20k); 2279 (1099
+scenes) generalizes better but the network is the limit (034f TTO: 25.5 dB reachable). User: more data,
+bigger point backbone, Muon on every weight.
+
+**What.** Exactly 037 (2317) with three changes:
+1. Data: the 1099 train scenes (`FULL1K=1`, `dl3dv_1k133.json`), same 10 + 13 eval scenes.
+2. Point backbone: Utonia-small (`UTONIA=small`, new switch in `jobs/ffgsplat_036_bal_submit.sh`;
+   official pretrained `utonia_small.pth`: stages 36/72/144/288/432, 37.25M params vs tiny 9.33M);
+   hypercolumn → 256 as before. ConvNeXt-T from the DINOv3 weights as before.
+3. `MUON_EXTEND=1` (039).
+Command: `FULL1K=1 SLICE=1 NGPUS=2 GRAD_ACCUM=1 LR=4e-4 UTONIA=small MUON_EXTEND=1 FULLRES=1 AUG_IMG=A
+PERC_LAMBDA=0.5 PERC_HALF=true PERC_BF16=true NUM_STEPS=20000 EVAL_EVERY=1000 SAVE_EVERY=1000 TAG=037k`.
+2 x 3g.71gb (gloo), 2 scenes per update, LR 4e-4, 20k steps (40k scene samples, ≈36 visits per scene vs
+≈333 in 037), encoders frozen 1000 steps. 32 CPUs / 256G (1099 scenes = 75.7 GiB of points in RAM). Run
+`036k_..._fullres32_augA_muonX_perc0.5hbf16_cnxt_uto_small_bal384_dl3dv1k133_acc1x2_lr4e-4_20000_037k`
+(prefix `036k` = the submit script's FULL1K tag).
+
+**Submit-script switches added** (`jobs/ffgsplat_036_bal_submit.sh`, backup
+`backups/ffgsplat_036_bal_submit.sh.pre_utsmall_20261130`): `UTONIA=tiny|small|base`, `VIEWS=`,
+`GRES_OVERRIDE=`, extra `key=value` overrides passed through.
+
+**Smoke tests / starts.**
+- 2343 (Utonia-small, 2g.35gb, 8 views): OOM (32.5 GB slice). Built the Utonia-small scene cache
+  (`d05bc8d38626`, key includes `backbone.name`).
+- 2368 (this run without Muon-extend): cache completed for all 1112 scenes (~80 GB more), 38 GiB reserved
+  with encoders frozen; cancelled by the user (smoke tests must be separate and ≤ 30 steps).
+- 2371 (30-step memory smoke, 1 slice, 120 scenes, Muon-extend, encoders trainable from step 10):
+  **39.1 GiB reserved** (37.4 GiB peak allocated) of ~67, ~5 s / step.
+- 2372: cache read in 21 s; ~37.5 GiB reserved, 3.3-6 s / step at the start; expected ~35-40 h.
+
+**Caveats.** Three changes at once: a gain over 037 cannot be attributed to one of them. Memorization
+watch: 2279 at the same 40k scene samples (its step 5k) had seen − unseen 0.51 dB, 037 reached 1.06 dB
+by 4k; a gap ≥ ~1 dB by 4k with unseen flat = memorizing (options then: Utonia drop-path 0.1 with a
+train / eval-mode render check (016's collapse), augmentation B, Utonia LR x0.05, longer freeze).
+
+**Interim (2026-12-02, step 7k, ~5.6 s / step → end ≈ Dec 2 22:00 UTC).** No memorization so far:
+
+| step | 999 | 1999 | 2999 | 3999 | 4999 | 5999 | 6999 |
+|---|---|---|---|---|---|---|---|
+| unseen | 17.61 | 18.68 | 19.14 | 19.07 | 19.29 | 19.40 | 19.45 |
+| seen | 16.89 | 18.54 | 19.11 | 19.14 | 19.58 | 19.62 | 19.74 |
+| seen − unseen | −0.72 | −0.14 | −0.03 | 0.07 | 0.29 | 0.22 | 0.29 |
+
+Gap 0.07 dB at 4k (037: 1.06), unseen still rising. Peak allocated after unfreezing: typically 37–40 GiB
+per 3g slice, max 58.4 GiB so far (largest scenes); reserved up to 64 GiB. Overall grad norm > 1.0 in
+322 of the last 400 logged steps (clip 1.0 is per group).
+
+---
+
+## 2026-12-01 · 036k inference viewer (analysis tool, no training)
+
+`viewers/infer_036k` (copy of `infer_034f` + the 036 per-point offset bound: offsets shown as a fraction
+of each point's bound max(3 vox, 8 % of the reference-camera distance), stats in voxels + bound p50 /
+p95). Data: `STEPS="046999" sbatch jobs/viewer_infer036k_prep.slurm` (2g.35gb, ~3 min for the 23 eval
+scenes, ~0.8 GB per step; PSNR equals the training log's eval, e.g. 0a1b7c20 22.27 vs 22.263). Served by
+`jobs/viewers_http.slurm` → http://localhost:8765/infer_036k/. 2279 at step 46999, weakest unseen:
+6d81c5ab 15.47, dafa9c7c 15.60, 2f3e1c0f 18.27; 0a1b7c20: median offset 0.6 vox of a median bound
+11.5 vox, 2.1 % saturated. (2279 at 49999: unseen 19.78, seen 21.47.)
+
+---
+
+## 2026-12-02 · 037kb — 037k + Utonia-base + encoders' LR x 0.3 + 4 scenes per update (job 2379, running)
+
+**What.** 2372's recipe (037k) with three changes: (1) Utonia-base (137.25M params, `utonia.pth`; stages
+54/108/216/432/576, depths 3/3/3/12/3; small = 37.25M, 36…432, 2/2/2/6/2); (2) pretrained encoders' LR
+x 0.3 instead of x 0.1 (Utonia and ConvNeXt: 1.2e-4 after unfreezing at step 1000); (3) 4 scenes per
+update (2 full H200 x grad accum 2, NCCL) instead of 2. Main LR 4e-4, 20k steps (80k scene samples,
+≈73 visits per scene), eval / save every 1000, 32 views, everything else = 2372. Model ≈140M in total.
+`jobs/ffgsplat_037kb_submit.sh` (`MODE=smoke` = 30-step memory smoke on 1 H200, 120 scenes, encoders
+trainable from step 10, no eval / saves / wandb; default = the run). Run name
+`037kb_…_ug0.04_elr0.3-0.3_fullres32_augA_muonX_perc0.5hbf16_cnxt_uto_base_bal384_dl3dv1k133_acc2x2_lr4e-4_20000`.
+
+**Submit-script switches added** (`jobs/ffgsplat_036_bal_submit.sh`; backup
+`backups/ffgsplat_036_bal_submit.sh.pre_jobtag_20261202`): `JOB_TAG_OVERRIDE=` (run-name prefix; here `037kb`
+instead of FULL1K's `036k`), `UTO_LR_MULT=` (Utonia LR multiplier, was hard-coded 0.1; non-default
+encoder multipliers add `_elr<uto>-<img>` to the name). 2372's command still yields its old name.
+
+**Scene cache.** Key of `backbone.name=utonia` = `2278e06c2e30` (key = sha1 of `key.json`, first 12 hex);
+created as a hardlinked copy of the Utonia-small cache `d05bc8d38626` (files byte-identical; the keys
+differ only in `backbone.name`), so no extra space and no rebuild.
+
+**Expected memory** (from 2372, small, 1 scene per GPU: 35 GiB frozen, 37–40 typical, max 58.4 GiB after
+unfreezing): base adds ≈1.1 GB weights / grads / Muon state and ≈2.25x the stored Utonia activations
+(+4–6 GiB) → ≈43–47 GiB typical, ≈65–70 GiB on the largest scenes; fits a full H200, too tight for 3g.
+
+**Caveats.** Three changes vs 2372 at once (size, encoder LR, batch): a difference cannot be attributed to
+one. Needs the 4 H200 that 2279 holds (2279 plateaued: unseen 19.70–19.78 since 20k). Watch: unseen still
+rising > 0.2 dB / 2k at 15–20k → undertrained (next: 30–40k); seen − unseen ≥ ~1 dB with unseen flat →
+memorizing. Results: pending.
+
+**Launch (2026-12-02).** 2279 cancelled at step 52.5k (last checkpoint `step_051999.pt`). Smoke 2378 (1 H200,
+120 scenes, encoders trainable from step 10, 30 steps): exit 0; **peak 40.4 GiB allocated / 43.9 GiB reserved**
+(frozen: 28.8 / 31.2); 3.1–3.6 s per scene-step once trainable; Utonia groups = Muon 44.81M (attention / MLP)
++ 92.30M (24 sparse-conv kernels) + AdamW 0.14M = 137.25M (all of it in the optimizer). Run **2379** (2 x H200,
+accum 2): cache `2278e06c2e30` read in 20 s; frozen steps 3.9–4.1 s, 35.5 GiB allocated. Expected ≈6.5–7 s per
+step after unfreezing → ≈38–40 h incl. evals (end ≈ Dec 3 afternoon UTC).
+
+**Decisions behind the settings (discussion 2026-12-02).**
+- Encoders' LR x 0.3: the x 0.1 multiplier dates from the small encoders and was never tuned; with
+  ≈36–73 visits per scene the run is far from memorizing, so the pretrained parts can move faster.
+- Main LR kept at 4e-4 (never swept; inherited): with Muon's moonlight scaling (update RMS ≈ 0.2 x LR per
+  element whatever the shape) a wider matrix already gets a larger total change at the same LR, and the
+  per-group clip at 1.0 is hit often at 2 scenes per update. 2 → 4 scenes would allow ≈1.4x (≈5.5e-4, the
+  8-scene value of 034f / 036k); left at 4e-4 so that the encoder LR is the only LR change.
+- 4 scenes per update, not 8: 8 on 2 GPUs = accum 4 (≈4x the time per step) and 160k scene samples in
+  20k steps (≈145 visits per scene, 2279's regime where the gap reached 1.2 dB at 20k with Utonia-tiny).
+- 32 rendered views kept: one view per k-means camera cluster already covers each scene (≈11 % of its
+  ≈270–300 train views), views of a scene are correlated, and the update's noise is dominated by the
+  2–4 scenes drawn. 64 views would cost ≈+15–30 % per step (render + loss = 0.8 s of 8.4 s in the speed
+  bench, plus the perceptual loss) and almost no memory (16 → 32 views: +1 GB in test 1742).
+- 20k steps: the encoders are pretrained (adapted, not learned from scratch) and bigger models are
+  usually more sample-efficient; 80k scene samples = 2x 2372's. Stopping a longer cosine schedule early
+  would leave the LR undecayed, so a longer run (30–40k) only if unseen is still rising at 15–20k, or
+  right away if the smoke shows < ~6 s / step.
+
+---
+
+## 2026-12-02 · Reference · parameter counts (Utonia sizes, ReSplat)
+
+Counted from the checkpoint files' tensor shapes on the login node (no torch; Utonia-small's count
+matches the 37.25M the trainer logs).
+
+| model | params | detail |
+|---|---|---|
+| Utonia-tiny (`utonia_tiny.pth`) | 9.33M | channels 18/36/72/144/216, depths 2/2/2/6/2 |
+| Utonia-small (`utonia_small.pth`) | 37.25M | channels 36/72/144/288/432, depths 2/2/2/6/2 |
+| Utonia-base (`utonia.pth`) | 137.25M | channels 54/108/216/432/576, depths 3/3/3/12/3, heads 3/6/12/24/32; pretrained with drop path 0.3 (ours 0) |
+| ReSplat-base (DL3DV 512x960, 8 views) | 223.98M | depth predictor 106.38M (of which monocular ViT-B 86.58M), point transformer `encoder.pt` 96.95M, refinement (update module / error attention / head / feature / projections) 14.6M, Gaussian regressor + head 5.4M, other projections 0.6M |
+| ours, 037k (Utonia-small) | ≈39.8M | Muon 39.65M + AdamW 0.15M with Muon-extend; ConvNeXt stages 1–2 1.25M |
+| ours, 037kb (Utonia-base) | ≈140M | Utonia ≈98 % of it |
+
+Our point side with base (137M) would exceed ReSplat's (97M); the whole model stays ≈0.6x ReSplat, the
+gap being ReSplat's ViT-B image side (vs our 1.3M ConvNeXt part + stem).
+
+---
+
+## 2026-12-02 · DL3DV-2K downloaded + plan for 2K / 3K + storage audit (data, no training)
+
+**Download.** `sbatch jobs/dl3dv_download/dl3dv_download.slurm 2K` (job 2377, CPU, 8 workers): 1000
+scenes in the 2K batch, 20 benchmark scenes skipped, **980 ok / 0 bad**, 287 GB, 98 min (the HF rate
+limit sets the pace). Output `datasets/dl3dv_2k/<hash>/gaussian_splat/{images_4, sparse/0,
+transforms.json}` + `status.json` / `DONE`. Not yet converted / pointed / merged.
+
+**Plan** for 2K + 3K (≈1,955 usable scenes): `docs/plan_dl3dv_2k3k.md` (checklist: script changes to
+the 1K pipeline, commands per step, timings, pitfalls). Pipeline per batch: download → usable list →
+JPEG packages + checks → EDGS slim points + DA3 check (≈6.2 min per scene per slice ≈ 100 slice-hours
+per 1000 scenes) → merged symlink roots + split `dl3dv_2k133.json` → normals + kNN → scene cache.
+
+**Storage per scene** (measured on DL3DV-1K): raw 313 MB, EDGS slim 195, scene cache 77 (per key),
+JPEG packages 55, normals 13, kNN 9, DA3 check 4 → ≈0.67 GB; ≈0.66 TB per 1000 scenes, 1.33 TB for
+2K + 3K vs 1.2 TB free on 2026-12-01 → 2K end to end first, then cleanup + 3K. Raw PNGs must stay
+(the Parser checks every COLMAP image exists, `data/datasets/colmap.py:316`).
+
+**Scene-cache audit.** The cache is the DL3DV loader's, not Utonia's (Parser + final EDGS points per
+scene; startup in seconds instead of ~40 min, points memory-mapped and shared by ranks / workers). Its
+key includes `backbone.name`, so the tiny (`ada5d707379f`) and small (`d05bc8d38626`) caches are
+**byte-identical** (key.json differs only in the name; means / feat compared) = 85 GB duplicated.
+Third key `9bd065a65ddf` (88 GB) = 034k's, unused now. Cleanup candidates (not done; need the user's
+OK): `9bd065a65ddf`, `ada5d707379f` → hardlinks after 2279 ends, `normals_1k_up` (14 GB, 034k only).
+Fix for the future: drop `name` from `bb_keys` in `TrainerDL3DV._cache_key` (with a one-off rename).
+
+**Processing (2026-12-02).** Pipeline scripts take the batch now (defaults = 1K; backups
+`backups/dl3dv_pipeline_pre2k_20261202/`): `SRC` / `OUT` / `PKG` overrides in `convert_1k.slurm`,
+`check_1k_gpu.slurm`, `process_scene.sh`; `submit_all.sh` takes `BATCH`, `SLICES` (incl. full `h200`), `DEP`
+(the 1K-only verify step is skipped for other batches); `prep_036_nosky.slurm` and
+`ffgsplat_036_bal_submit.sh` (FULL1K) take `SPLIT_NAME` (default `dl3dv_1k133`; run names unchanged). New:
+`jobs/dl3dv_convert/make_scenes_ok.py` (980 / 980 usable), `jobs/dl3dv_merge.py` (links + split; dry run OK).
+Convert array 2380: 0 failures, 53 GB, ≈2 s per scene; CPU checks 964 ok + 16 borderline (min JPEG PSNR
+37.1–38.0 dB vs the 38 threshold, or K off by 1–5e-6; kept, as 1K's 5). GPU decode check 2414 running.
+Points jobs 2391–2400 (2 x H200, 4 x 2g, 4 x 1g, one claim dir): ≈4 min per scene on a full H200
+(undistort 13 s, DA3 55 s, delentropy 13 s, EDGS 160 s, DA3 check 8 s), ≈10 h for the batch.
+
+---
+
 
 ---
 
 ## Open questions / next
+
+- 040 running as job 2422 (control `convnext` + `geo_xattn` not run).
+- 041 (spatial neck, implemented, not run): `sbatch jobs/check_041.slurm`, then
+  `MODE=smoke bash jobs/ffgsplat_041_submit.sh`, then the run; each needs a go.
+- **Next launch: perceptual loss on** (`PERC_LAMBDA=0.5`, change 11 of 036; see the 2026-11-28 entry).
+- ~~Next run: Muon on everything~~ → checked (2370) and on in 037k (2372).
+- Plan from 2026-11-30 (not started): diagnostics on 2279 (TTO colour vs geometry, track-colour oracle,
+  Utonia receptive field, speed bench), then 120-scene screens of (1) multi-view track aggregation per
+  point, (2) model size (fusion blocks, Utonia-small, ConvNeXt stage 3), (3) Utonia grid 0.02 / kNN
+  point conv; keep a change at ≥ +0.3 dB unseen.
+- 037kb (Utonia-base) running as job 2379 (smoke 2378 passed).
+- LR screen on Utonia-small (cheap, slices): main LR 8e-4 and encoders x 0.3, 2–4k steps each, unseen at
+  2k / 4k vs 2372 (18.68 / 19.07). Then optionally 64 rendered views.
+- DL3DV-2K: script edits + steps 2–7 of `docs/plan_dl3dv_2k3k.md`; cleanup decisions before 3K.
+- Scene-cache key: drop `backbone.name` (identical caches per Utonia size).
 
 - Longer-term goal: chunked reconstruction with chunk-relative PE — see
   `docs/chunking_plan.md`.
@@ -797,6 +1878,8 @@ expected ~45 h).
 - Untried option: `input.pos_norm=layer` (LayerNorm over the PE channels).
 - The RoMa MLP's output is unnormalized (no norm after its last Linear); its
   range during training has not been measured.
-- LitePT's stem output is not deterministic run to run for identical inputs
-  (likely duplicate points per voxel in spconv's hash) — affects every run;
-  not verified.
+- LitePT is not deterministic run to run for identical inputs: every point
+  changes between two forwards, also points alone in their voxel (029), so not
+  duplicate points per voxel. Likely `GridPooling(shuffle_orders=True)`
+  reshuffling the attention orders on every forward, eval included — not
+  verified (check: same forward with `shuffle_orders=False`).
