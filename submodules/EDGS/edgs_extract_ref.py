@@ -118,7 +118,14 @@ def parse_args(argv=None):
     sel.add_argument("--sh_degree", type=int, default=3)
 
     ft = p.add_argument_group("features")
-    ft.add_argument("--pca_basis", required=True,
+    ft.add_argument("--no_features", action="store_true",
+                    help="Skip the VGG / DINO features: feat is (N, 0), no PCA basis needed, no feature "
+                         "extractor run (points, ref_cam / ref_uv, sky, complexity as usual).")
+    ft.add_argument("--slim_ply", action="store_true",
+                    help="Write point_cloud.ply with x, y, z, f_dc_0..2, opacity only (no normals, f_rest, "
+                         "scale, rotation): ~28 instead of 248 bytes / point. Readers of xyz + DC colour "
+                         "(ffgsplat load_edgs_points, da3_point_check.py) are unaffected.")
+    ft.add_argument("--pca_basis", default=None,
                     help="Global basis from edgs_fit_pca.py. Its blocks decide which "
                          "RoMa strides are sampled.")
     ft.add_argument("--feat_native", action="store_true",
@@ -237,8 +244,11 @@ def init_with_ref_features(gaussians, scene, cfg, roma_model, device, extractor,
             all_new_rotation.append(torch.stack([gaussians._rotation[-1].clone().detach()] * N, dim=0))
 
             # --- reference-view features ---
-            blocks = extractor.sample(source_idx, cam_to_pil(cam), kptsA_np[:N])
-            rec["feat"].append(pca.project(blocks).cpu().numpy().astype(np.float16))
+            if extractor is None:
+                rec["feat"].append(np.zeros((N, 0), dtype=np.float16))
+            else:
+                blocks = extractor.sample(source_idx, cam_to_pil(cam), kptsA_np[:N])
+                rec["feat"].append(pca.project(blocks).cpu().numpy().astype(np.float16))
             rec["xyz"].append(new_xyz.cpu().numpy().astype(np.float32))
             rec["ref_cam"].append(np.full(N, source_idx, dtype=np.int16))
             rec["ref_uv"].append(np.asarray(kptsA_np[:N], dtype=np.float32))
@@ -384,7 +394,7 @@ def add_sky_points(gaussians, record, cameras, extractor, pca, args, device):
         best[better], ref_cam[better], ref_uv[better] = c[better], j, uv[better]
 
     # rgb + features at the reference pixels, as for the points.
-    feat = torch.zeros(m, pca.layout()[1], device=device)
+    feat = torch.zeros(m, 0 if pca is None else pca.layout()[1], device=device)
     rgb = torch.zeros(m, 3, device=device)
     for j in tqdm(chosen, desc="sky views"):
         sel = torch.nonzero(ref_cam == j).squeeze(1)
@@ -392,7 +402,8 @@ def add_sky_points(gaussians, record, cameras, extractor, pca, args, device):
             continue
         cam, uv = cameras[j], ref_uv[sel].float()
         with torch.no_grad():
-            feat[sel] = pca.project(extractor.sample(j, cam_to_pil(cam), uv))
+            if extractor is not None:
+                feat[sel] = pca.project(extractor.sample(j, cam_to_pil(cam), uv))
             img = cam.original_image.to(device).float()[None]
             rgb[sel] = F.grid_sample(img, uv.view(1, -1, 1, 2), align_corners=False)[0, :, :, 0].T
 
@@ -463,6 +474,23 @@ def add_complexity(record, cameras, args):
     return entry
 
 
+def save_slim_ply(gaussians, path):
+    """x, y, z, f_dc_0..2, opacity (float32), the rows of the full 3DGS PLY."""
+    from plyfile import PlyData, PlyElement
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    xyz = gaussians._xyz.detach().cpu().numpy()
+    dc = gaussians._features_dc.detach().transpose(1, 2).flatten(start_dim=1).cpu().numpy()
+    op = gaussians._opacity.detach().cpu().numpy()[:, 0]
+    names = ["x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2", "opacity"]
+    v = np.empty(len(xyz), dtype=[(n, "f4") for n in names])
+    for i, n in enumerate(names[:3]):
+        v[n] = xyz[:, i]
+    for i in range(3):
+        v[f"f_dc_{i}"] = dc[:, i]
+    v["opacity"] = op
+    PlyData([PlyElement.describe(v, "vertex")]).write(path)
+
+
 def sha1(path):
     h = hashlib.sha1()
     with open(path, "rb") as f:
@@ -505,11 +533,17 @@ def main(argv=None):
     roma_model.refine_res = refine
     print(f"      RoMa coarse {roma_model.h_resized}x{roma_model.w_resized}, refine {refine}; "
           f"features {'native, DINO stride ' + str(args.dino_stride) if args.feat_native else 'at the coarse resolution'}")
-    pca = BlockPCA.load(args.pca_basis, device)
-    strides = sorted(int(n[len("roma"):]) for n in pca.dims)
-    extractor = MultiScaleFeatureExtractor(roma_model, strides, device=device, cache_size=1,
-                                           native=args.feat_native, dino_stride=args.dino_stride)
-    spans, total_dim = pca.layout()
+    if args.no_features:
+        pca = extractor = None
+        spans, total_dim = {}, 0
+    else:
+        if args.pca_basis is None:
+            raise SystemExit("--pca_basis is required unless --no_features")
+        pca = BlockPCA.load(args.pca_basis, device)
+        strides = sorted(int(n[len("roma"):]) for n in pca.dims)
+        extractor = MultiScaleFeatureExtractor(roma_model, strides, device=device, cache_size=1,
+                                               native=args.feat_native, dino_stride=args.dino_stride)
+        spans, total_dim = pca.layout()
     print(f"      blocks {spans} -> {total_dim} dims")
 
     print(f"[3/5] Initializing: {cfg.num_refs} refs x {cfg.nns_per_ref} nns x "
@@ -549,7 +583,10 @@ def main(argv=None):
     print("[5/5] Saving")
     ply_path = os.path.join(out_dir, "point_cloud", "iteration_0", "point_cloud.ply")
     os.makedirs(os.path.dirname(ply_path), exist_ok=True)
-    gaussians.save_ply(ply_path)
+    if args.slim_ply:
+        save_slim_ply(gaussians, ply_path)
+    else:
+        gaussians.save_ply(ply_path)
     write_cfg_args(out_dir, dataset, args.sh_degree)
     record.pop("xyz")   # only kept for the alignment assert; the PLY has it
 
@@ -563,10 +600,11 @@ def main(argv=None):
         "feature_dtype": "float16",
         "blocks": spans,
         "block_feature_std": {n: float(feat[:, a:b].std()) for n, (a, b) in spans.items()},
-        "pca_basis": os.path.abspath(args.pca_basis),
-        "pca_basis_sha1": sha1(args.pca_basis),
-        "pca_explained_variance": {n: float(v.sum()) for n, v in pca.explained.items()},
-        "features_from": "reference view only, "
+        "pca_basis": None if pca is None else os.path.abspath(args.pca_basis),
+        "pca_basis_sha1": None if pca is None else sha1(args.pca_basis),
+        "pca_explained_variance": {} if pca is None else {n: float(v.sum()) for n, v in pca.explained.items()},
+        "slim_ply": bool(args.slim_ply),
+        "features_from": "none (--no_features)" if pca is None else "reference view only, "
                          + (f"VGG at the native resolution, DINOv2 at the native aspect, stride {args.dino_stride}, "
                             if args.feat_native else
                             f"RoMa encoder input {roma_model.h_resized}x{roma_model.w_resized}, ")

@@ -88,8 +88,12 @@ def select_cameras_kmeans(cameras, K):
     cluster_assignments, _ = vq(cameras, cluster_centers)
 
     # Find the camera nearest to each cluster center
+    # scipy's kmeans drops empty clusters, so it can return fewer than K centres (near-duplicate poses,
+    # e.g. a static camera); loop over the centres it returned, skipping any that end up without members.
     selected_indices = []
-    for k in range(K):
+    for k in range(len(cluster_centers)):
+        if not np.any(cluster_assignments == k):
+            continue
         cluster_members = cameras[cluster_assignments == k]
         distances = cdist([cluster_centers[k]], cluster_members)[0]
         nearest_camera_idx = np.where(cluster_assignments == k)[0][np.argmin(distances)]

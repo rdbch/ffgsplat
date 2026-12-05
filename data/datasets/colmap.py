@@ -60,6 +60,26 @@ def _resize_image_folder(image_dir: str, resized_dir: str, factor: int) -> str:
     return resized_dir
 
 
+def centered_undistort_K(K: np.ndarray, params: np.ndarray, width: int, height: int) -> np.ndarray:
+    """New pinhole K for undistorting to the full (width, height) frame with the principal point at the
+    image centre (cx = W / 2, cy = H / 2: the DL3DV benchmark / COLMAP convention, which 3DGS / EDGS
+    assume) and the smallest focal (one scale for x and y) whose undistortion map samples only inside
+    the distorted image (no black pixels). Starts from getOptimalNewCameraMatrix(alpha 0,
+    centerPrincipalPoint) and grows the focal by 0.05 % steps if the half-pixel shift of the centre
+    needs it. Also used by jobs/dl3dv_convert/convert_scene.py (keep the two identical)."""
+    newK, _ = cv2.getOptimalNewCameraMatrix(K, params, (width, height), 0, (width, height),
+                                            centerPrincipalPoint=True)
+    newK = np.array(newK, dtype=np.float64)
+    newK[0, 2], newK[1, 2] = width / 2.0, height / 2.0
+    for _ in range(200):
+        m1, m2 = cv2.initUndistortRectifyMap(K, params, None, newK, (width, height), cv2.CV_32FC1)
+        if (m1 >= 0).all() and (m1 <= width - 1).all() and (m2 >= 0).all() and (m2 <= height - 1).all():
+            return newK
+        newK[0, 0] *= 1.0005
+        newK[1, 1] *= 1.0005
+    raise RuntimeError("centered_undistort_K: no focal without black pixels")
+
+
 @dataclass
 class ParserConfig:
     """Config for `Parser`, structured so it can be embedded in an OmegaConf tree."""
@@ -72,6 +92,14 @@ class ParserConfig:
     # cameras, poses, 3D points without tracks / 2D keypoints) instead of the binary
     # files through pycolmap; same values, ~100x faster. `point_indices` stays empty.
     colmap_json: bool = False
+    # Distorted cameras (OPENCV, e.g. DL3DV-1K/10K): True = gsplat's behaviour, the
+    # getOptimalNewCameraMatrix(alpha 0) K and a crop to its ROI. False = the full frame
+    # with a centred principal point (`centered_undistort_K`; the benchmark convention,
+    # assumed by EDGS / 3DGS: an off-centre K gave ~2 px EDGS reprojection errors on
+    # DL3DV-1K), same K / size as the JPEG packages (jobs/dl3dv_convert). PINHOLE data
+    # (Mip-NeRF 360, DL3DV benchmark) is never undistorted, so this does not apply.
+    # Fisheye always crops (its mask is defined on the ROI).
+    undistort_crop: bool = False
     gaussian_ckpt_path: Optional[str] = None
     """Path to a simple_trainer.py checkpoint (.pth) to load reference Gaussian
     parameters (means, scales, quats, opacities, sh0, shN) from."""
@@ -368,6 +396,9 @@ class Parser:
         dataset, the intrinsics stored in COLMAP correspond to 2x upsampled images."""
         actual_image = imageio.imread(self.image_paths[0])[..., :3]
         actual_height, actual_width = actual_image.shape[:2]
+        # The image files' size. imsize_dict below can be 1 px short of it (int() of a
+        # float ratio: 959 * 960 / 959 -> 959); kept as is for its existing users.
+        self.image_hw = (actual_height, actual_width)
         colmap_width, colmap_height = self.imsize_dict[self.camera_ids[0]]
         s_height, s_width = actual_height / colmap_height, actual_width / colmap_width
         for camera_id, K in self.Ks_dict.items():
@@ -389,9 +420,14 @@ class Parser:
             width, height = self.imsize_dict[camera_id]
 
             if self.camtype == "perspective":
-                K_undist, roi_undist = cv2.getOptimalNewCameraMatrix(
-                    K, params, (width, height), 0
-                )
+                if self.cfg.undistort_crop:
+                    K_undist, roi_undist = cv2.getOptimalNewCameraMatrix(
+                        K, params, (width, height), 0
+                    )
+                else:
+                    # Full frame, centred principal point (`ParserConfig.undistort_crop`).
+                    K_undist = centered_undistort_K(K, params, width, height)
+                    roi_undist = [0, 0, width, height]
                 mapx, mapy = cv2.initUndistortRectifyMap(
                     K, params, None, K_undist, (width, height), cv2.CV_32FC1
                 )
@@ -439,7 +475,9 @@ class Parser:
             self.mapy_dict[camera_id] = mapy
             self.Ks_dict[camera_id] = K_undist
             self.roi_undist_dict[camera_id] = roi_undist
-            self.imsize_dict[camera_id] = (roi_undist[2], roi_undist[3])
+            if self.cfg.undistort_crop or self.camtype == "fisheye":
+                self.imsize_dict[camera_id] = (roi_undist[2], roi_undist[3])
+            # else: full frame, imsize unchanged (`ParserConfig.undistort_crop`)
             self.mask_dict[camera_id] = mask
 
     def _init_scene_scale(self) -> None:
@@ -473,6 +511,10 @@ class DatasetConfig:
     split: str = "train"
     patch_size: Optional[int] = None
     load_depths: bool = False
+    # False: no image is read; items carry `image_index` (the parser index, = the frame
+    # of the scene's JPEG package) and `image_hw`, and the trainer decodes the image on
+    # the GPU from the package (`data.image_source=pkg`).
+    load_images: bool = True
 
 
 class Dataset:
@@ -481,6 +523,8 @@ class Dataset:
     def __init__(self, parser: Parser, cfg: DatasetConfig):
         self.parser = parser
         self.cfg = cfg
+        if not cfg.load_images and cfg.patch_size is not None:
+            raise ValueError("DatasetConfig.load_images=False does not support patch_size")
         indices = np.arange(len(self.parser.image_names))
         if cfg.split == "train":
             self.indices = indices[indices % self.parser.cfg.test_every != 0]
@@ -492,8 +536,10 @@ class Dataset:
 
     def __getitem__(self, item: int) -> Dict[str, Any]:
         index = self.indices[item]
-        image = imageio.imread(self.parser.image_paths[index])[..., :3]
         camera_id = self.parser.camera_ids[index]
+        if not self.cfg.load_images:
+            return self._item_without_image(item, index, camera_id)
+        image = imageio.imread(self.parser.image_paths[index])[..., :3]
         K = self.parser.Ks_dict[camera_id].copy()  # undistorted K
         params = self.parser.params_dict[camera_id]
         camtoworlds = self.parser.camtoworlds[index]
@@ -506,8 +552,9 @@ class Dataset:
                 self.parser.mapy_dict[camera_id],
             )
             image = cv2.remap(image, mapx, mapy, cv2.INTER_LINEAR)
-            x, y, w, h = self.parser.roi_undist_dict[camera_id]
-            image = image[y : y + h, x : x + w]
+            if self.parser.cfg.undistort_crop or self.parser.camtype == "fisheye":
+                x, y, w, h = self.parser.roi_undist_dict[camera_id]
+                image = image[y : y + h, x : x + w]
 
             # Random crop
         if self.cfg.patch_size is not None:
@@ -552,4 +599,24 @@ class Dataset:
             data["points"] = torch.from_numpy(points).float()
             data["depths"] = torch.from_numpy(depths).float()
 
+        return data
+
+    def _item_without_image(self, item, index, camera_id):
+        """`load_images=False`: the camera only, plus the parser index and the image
+        size (`parser.image_hw`, the image files' size; no crop) for the trainer's decode."""
+        if self.cfg.load_depths:
+            raise NotImplementedError("DatasetConfig.load_images=False with load_depths")
+        if self.parser.cfg.undistort_crop or self.parser.camtype == "fisheye":
+            raise NotImplementedError("DatasetConfig.load_images=False with an undistortion crop")
+        height, width = self.parser.image_hw
+        data = {
+            "K":           torch.from_numpy(self.parser.Ks_dict[camera_id].copy()).float(),
+            "camtoworld":  torch.from_numpy(self.parser.camtoworlds[index]).float(),
+            "image_id":    item,
+            "image_index": int(index),
+            "image_hw":    (int(height), int(width)),
+        }
+        mask = self.parser.mask_dict[camera_id]
+        if mask is not None:
+            data["mask"] = torch.from_numpy(mask).bool()
         return data
