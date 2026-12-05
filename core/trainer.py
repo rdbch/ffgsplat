@@ -1213,6 +1213,11 @@ class Trainer:
             self.optimizer, max_lr = self._build_muon(opt_cfg)
         else:
             raise ValueError(f"optimizer.name must be adamw or muon, got {opt_cfg.name!r}")
+        if opt_cfg.schedule == "wsd":
+            self._build_wsd(opt_cfg, max_lr)
+            return
+        if opt_cfg.schedule != "onecycle":
+            raise ValueError(f"optimizer.schedule must be onecycle or wsd, got {opt_cfg.schedule!r}")
         # Linear warmup from `warmup_start_ratio * lr` to `lr` over the first
         # `warmup_pct` of training, then cosine decay to `final_lr_ratio * lr`.
         # Stepped once per training step. Adam's betas / Muon's momentum are
@@ -1227,6 +1232,43 @@ class Trainer:
             div_factor=1.0 / opt_cfg.warmup_start_ratio,
             final_div_factor=opt_cfg.warmup_start_ratio / opt_cfg.final_lr_ratio,
         )
+
+    def _build_wsd(self, opt_cfg, max_lr):
+        """(2026-12-05) `optimizer.schedule=wsd`: a LambdaLR with `core.lr_schedule.wsd_factor` (warmup,
+        constant peak, decay over the last `decay_frac`), times a 0 -> 1 ramp after `backbone.freeze_steps`
+        for the Utonia encoder's groups when `encoder_ramp_steps` > 0. Stepped once per training step,
+        like OneCycleLR; its state (step count, peak LRs) is saved in the checkpoint."""
+        from core.lr_schedule import wsd_factor, ramp_factor
+        groups = self.optimizer.param_groups
+        peaks = list(max_lr) if isinstance(max_lr, (list, tuple)) else [max_lr] * len(groups)
+        assert len(peaks) == len(groups), (len(peaks), len(groups))
+        for g, lr in zip(groups, peaks):
+            g["lr"] = lr   # LambdaLR's base LR = the group's peak
+        total = self.cfg.trainer.num_steps
+        warmup = opt_cfg.warmup_steps if opt_cfg.warmup_steps > 0 else int(round(opt_cfg.warmup_pct * total))
+        decay_start = total - int(round(opt_cfg.decay_frac * total))
+        if not 0 <= warmup <= decay_start <= total:
+            raise ValueError(f"optimizer.schedule=wsd: need warmup {warmup} <= decay start {decay_start} <= {total}")
+        bb = self.cfg.get("backbone")
+        freeze = bb.freeze_steps if bb is not None else 0
+        ramp = opt_cfg.encoder_ramp_steps
+        if ramp > 0 and opt_cfg.name != "muon":
+            raise ValueError("optimizer.encoder_ramp_steps needs optimizer.name=muon (tagged encoder groups)")
+
+        def factor(step, enc):
+            f = wsd_factor(step, total, warmup, opt_cfg.decay_frac, opt_cfg.decay_shape,
+                           opt_cfg.warmup_start_ratio, opt_cfg.final_lr_ratio)
+            return f * ramp_factor(step, freeze, ramp) if enc else f
+
+        enc_flags = [str(g.get("tag", "")).startswith("encoder_") for g in groups]
+        self.scheduler = torch.optim.lr_scheduler.LambdaLR(
+            self.optimizer, [lambda s, e=e: factor(s, e) for e in enc_flags])
+        if self.is_main:
+            print(f"LR schedule wsd: warmup {warmup} steps from x{opt_cfg.warmup_start_ratio:g}, constant until step "
+                  f"{decay_start}, {opt_cfg.decay_shape} decay over {total - decay_start} steps to "
+                  f"x{opt_cfg.final_lr_ratio:g} at step {total - 1}"
+                  + (f"; Utonia groups ({sum(enc_flags)}) ramp 0 -> 1 over steps {freeze}-{freeze + ramp}"
+                     if ramp > 0 else ""))
 
     def _build_muon(self, opt_cfg):
         """Muon on the hidden `nn.Linear` weights of the backbone, feature
@@ -2483,7 +2525,8 @@ class Trainer:
         # Keys `OneCycleLR` keeps in each param group; missing from optimizer
         # states saved before the scheduler existed, so restore them from the
         # fresh groups after loading.
-        sched_keys = [{k: g[k] for k in ("initial_lr", "max_lr", "min_lr")} for g in self.optimizer.param_groups]
+        # (`optimizer.schedule=wsd`: LambdaLR keeps only `initial_lr`.)
+        sched_keys = [{k: g[k] for k in ("initial_lr", "max_lr", "min_lr") if k in g} for g in self.optimizer.param_groups]
         self.optimizer.load_state_dict(ckpt["optimizer"])
         self.start_step = ckpt["step"] + 1
         if "scheduler" in ckpt:

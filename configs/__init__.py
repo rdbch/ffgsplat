@@ -41,6 +41,18 @@ class OptimizerConfig:
     # LR at the start of warmup and at the last step, as fractions of `lr`.
     warmup_start_ratio: float = 0.1
     final_lr_ratio: float = 0.01
+    # (2026-12-05) LR schedule. "onecycle" (default, as before): warmup over `warmup_pct`, then cosine to
+    # `final_lr_ratio` over `trainer.num_steps`. "wsd" (warmup-stable-decay): linear warmup from
+    # `warmup_start_ratio` over `warmup_steps` (0 = warmup_pct x num_steps), the peak LR held constant, then
+    # a decay over the last `decay_frac` of num_steps down to `final_lr_ratio` at the last step, shaped by
+    # `decay_shape`: "1-sqrt" (Hagele et al. 2024) | "linear" | "cos". Same factor for every group.
+    schedule: str = "onecycle"
+    warmup_steps: int = 0
+    decay_frac: float = 0.325
+    decay_shape: str = "1-sqrt"
+    # wsd + Muon only: the Utonia encoder's groups (tags encoder_*) ramp linearly from 0 to their LR over
+    # this many steps after `backbone.freeze_steps` instead of starting at full LR. 0 = off.
+    encoder_ramp_steps: int = 0
     # Max global grad norm of the model's weights; 0 disables clipping.
     grad_clip: float = 1.0
     # (036, Muon only) `grad_clip` applied to each optimizer group on its own instead of

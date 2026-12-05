@@ -2081,6 +2081,58 @@ Backups: `backups/pre_bf16enc_20261205/`. Check / repro jobs ran inside the held
 
 ---
 
+## 2026-12-05 · WSD LR schedule (warmup–stable–decay) instead of OneCycle — run 2497 (training)
+
+**Why.** In the 1K runs, unseen PSNR stopped improving at ~8–12k steps (~30–45 visits per scene). The late
+gain of the 20k runs coincides with the cosine's LR fall rather than with the extra steps:
+
+| run | unseen 8k → 20k | seen 8k → 20k | seen − unseen @20k |
+|---|---|---|---|
+| 2422 (040) | 19.97 → 20.40 | 20.68 → 21.76 | 1.36 |
+| 2379 (037kb) | 19.80 → 19.99 | 20.53 → 21.38 | 1.39 |
+| 2279 (036k, 52k steps) | 19.53 → 19.71 (19.77 at 52k) | 20.16 → 20.90 (21.48) | 1.71 |
+
+So the cosine spends most of its steps at a decaying LR, starting right after the warmup. 2470 (041, 2K) is
+still at +0.15 dB unseen per 1000 steps at 6k with a seen − unseen gap of 0.26. WSD holds the peak LR and
+puts the decay at the end: Hägele et al. 2024 (constant + cooldown matches cosine, 1−sqrt beats linear, a
+cooldown of ≤20 % is enough) and MiniCPM's WSD. The stable checkpoints can later be branched into short decays.
+
+**Implementation** (flags, defaults = OneCycle as before):
+- `optimizer.schedule=wsd`, `warmup_steps`, `decay_frac`, `decay_shape` (1-sqrt | linear | cos) and
+  `encoder_ramp_steps` (Utonia groups ramp 0 → 1 after `backbone.freeze_steps`).
+- `core/lr_schedule.py` (pure Python; `python core/lr_schedule.py 20000` prints the curve) and
+  `Trainer._build_wsd` (LambdaLR).
+- The resume path no longer assumes OneCycle's group keys.
+- `SCHED=wsd` switch in `jobs/ffgsplat_041_submit.sh` (WARMUP_STEPS 1000, DECAY_FRAC 0.325, ENC_RAMP 500).
+
+**Curve, 20k steps:**
+- Warmup 0–1k from 4e-5 to 4e-4, constant 1k–13.5k, then 1−sqrt decay 13.5k–20k to 4e-6.
+- The decay goes through 2.0e-4 at 15.1k, 1.2e-4 at 16.75k and 5.7e-5 at 18.4k.
+- Utonia (×0.3) is frozen until 1k, then ramps to 1.2e-4 by 1.5k.
+- Mean LR over the run: 0.76 × peak, against ~0.51 × for the OneCycle of 2470.
+
+**Smoke 2496** (30 steps: warmup 10, ramp 10, decay from step 20):
+- The logged LR followed the curve exactly (4e-5 → 4e-4 → 4e-6), and the Utonia ramp was applied.
+- 51.4 GiB reserved, against 55.7 for smoke 2488. No errors.
+
+**Run 2497** = 2470's arguments plus the schedule only:
+- fp32 image encoder, 2K split, `dl3dv.max_radius_mult=5`, perceptual loss 0.5, MUON_EXTEND=1.
+- 2 × H200, 4 scenes per update, 20k steps, 4-day limit.
+- `results/041_…_20000_wsd_rcut5`; job `ffgs_041_wsd_rcut5`.
+- Compare it with 2470 (OneCycle) at equal steps. Expect 2497 to lag behind 2470 around 10–13k, when 2470's
+  LR is already low, then to overtake it during its decay (13.5k–20k).
+
+**Run 2498** = 2497 + `input.image_encoder_bf16=true`:
+- On 2 × 3g.71gb slices (`SLICE=1`, `trainer.dist_backend=gloo`: the slices are on different physical GPUs).
+- `trainer.cuda_memory_fraction=1.0` (a slice has 69.75 GiB, measured).
+- 6-day limit; `results/041_…_20000_wsd_bf16_mig_rcut5`.
+- **Memory is borderline:** 2470 (fp32) peaks at 74.3 GiB reserved, with 604 of 1330 logged steps above 66.3; bf16
+  saves ~8–12 GiB, giving an estimated peak of 62–66 GiB. The trainer has no OOM handling.
+- Also the first test of the bf16 encoder's quality: 2498 vs 2497 differ in the encoder precision and the
+  hardware (slices + gloo) only.
+
+A 40k variant (constant until 27k, decay 27k–40k) is the same switch with `NUM_STEPS=40000`; not launched.
+Backups: `backups/pre_wsd_20261205/`.
 
 ---
 
