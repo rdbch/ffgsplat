@@ -140,7 +140,9 @@ class Muon(Optimizer):
     should include a ``use_muon`` boolean key. Muon groups may additionally set
     ``muon_chunks`` (int, default 1): their tensors fuse that many logical
     matrices along dim 0 (e.g. 3 for a fused QKV weight) and each row-block is
-    orthogonalized separately.
+    orthogonalized separately. ``muon_flatten`` (bool, default False): tensors with more than two
+    dimensions (conv kernels, output channels first: [out, ...]) are orthogonalized as the
+    matrix [out, prod(rest)] instead of per trailing 2-D slice (the default, kept for old runs).
 
     Weight decay on BOTH sides is lr-coupled, PyTorch AdamW convention:
     ``p *= 1 - lr * wd`` (the Complete(d)P weight-decay scaling rules assume
@@ -335,10 +337,14 @@ class Muon(Optimizer):
             if not group.get("use_muon", True):
                 continue
             chunks = group.get("muon_chunks", 1)
+            flatten = group.get("muon_flatten", False)
             for p in group["params"]:
                 if p.ndim < 2:
                     continue
-                shape = (chunks, p.shape[0] // chunks, *p.shape[1:]) if chunks > 1 else tuple(p.shape)
+                if flatten and p.ndim > 2:
+                    shape = (p.shape[0], math.prod(p.shape[1:]))
+                else:
+                    shape = (chunks, p.shape[0] // chunks, *p.shape[1:]) if chunks > 1 else tuple(p.shape)
                 count = math.prod(shape[:-2])
                 slots.append((p, size, count))
                 index[id(p)] = (size, count)
@@ -434,6 +440,8 @@ class Muon(Optimizer):
 
     def _muon_step(self, group):
         if self._distributed_muon_group is not None:
+            if group.get("muon_flatten", False):
+                raise NotImplementedError("muon_flatten groups are not supported with distributed Muon")
             self._distributed_muon_step(group)
             return
         lr = group["lr"]
@@ -443,6 +451,9 @@ class Muon(Optimizer):
         steps = group["polar_express_steps"]
         chunks = group.get("muon_chunks", 1)
         scale_mode = group.get("update_scale", "none")
+        flatten = group.get("muon_flatten", False)
+        if flatten and chunks != 1:
+            raise ValueError("muon_flatten needs muon_chunks = 1")
 
         for p in group["params"]:
             if p.grad is None:
@@ -464,7 +475,10 @@ class Muon(Optimizer):
             else:
                 g = buf
 
-            if p.ndim >= 2:
+            if p.ndim > 2 and flatten:
+                # conv kernel [out, ...] -> the matrix [out, prod(rest)]
+                update = self._polar_update(p, g.reshape(g.shape[0], -1), steps).reshape(p.shape)
+            elif p.ndim >= 2:
                 if chunks > 1:
                     # fused logical matrices (e.g. QKV): polar per row-block
                     g = g.reshape(chunks, g.size(0) // chunks, *g.shape[1:])
