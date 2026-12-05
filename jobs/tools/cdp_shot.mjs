@@ -1,0 +1,20 @@
+// node cdp_shot.mjs <url> <out.png> <waitMs> [WxH]: open url in a running chrome (port 9333), wait, screenshot.
+const [,, url, out, waitMs, size = "1400x850"] = process.argv;
+const [W, H] = size.split("x").map(Number);
+const t = await (await fetch("http://127.0.0.1:9333/json/new?" + encodeURIComponent(url), { method: "PUT" })).json();
+const ws = new WebSocket(t.webSocketDebuggerUrl);
+let id = 0; const pend = {};
+const send = (method, params = {}) => new Promise((r) => { const i = ++id; pend[i] = r; ws.send(JSON.stringify({ id: i, method, params })); });
+ws.onmessage = (m) => { const d = JSON.parse(m.data); if (d.id && pend[d.id]) pend[d.id](d.result);
+  if (d.method === "Runtime.consoleAPICalled") console.log("console:", d.params.args.map((a) => a.value ?? a.description).join(" ").slice(0, 300));
+  if (d.method === "Runtime.exceptionThrown") console.log("exception:", (d.params.exceptionDetails.exception?.description || d.params.exceptionDetails.text).slice(0, 400)); };
+await new Promise((r) => (ws.onopen = r));
+await send("Runtime.enable");
+await send("Emulation.setDeviceMetricsOverride", { width: W, height: H, deviceScaleFactor: 1, mobile: false });
+const gl = await send("Runtime.evaluate", { expression: `(() => { const g = document.createElement("canvas").getContext("webgl2");
+  if (!g) return "no webgl2"; const e = g.getExtension("WEBGL_debug_renderer_info"); return e ? g.getParameter(e.UNMASKED_RENDERER_WEBGL) : g.getParameter(g.RENDERER); })()`, returnByValue: true });
+console.log("webgl renderer:", gl.result?.value);
+await new Promise((r) => setTimeout(r, Number(waitMs)));
+const s = await send("Page.captureScreenshot", { format: "png" });
+(await import("fs")).writeFileSync(out, Buffer.from(s.data, "base64"));
+console.log("saved", out); process.exit(0);
