@@ -542,6 +542,48 @@ class HeadConfig:
     # bound = max(`max_offset`, frac x distance to the point's reference camera) instead
     # of `max_offset` for every point; sky points keep `max_offset`. 0 = off.
     offset_bound_frac: float = 0.0
+    # (041, needs scale_ref=knn) Offsets in units of the point spacing: each point's bound is also
+    # capped at `offset_sigma_mult` x its reference scale (kNN spacing), i.e. bound = min(mult x sigma,
+    # the bound above). 0 = off.
+    offset_sigma_mult: float = 0.0
+    # (041) Rotation output. "quat": a free quaternion (4 numbers, identity at init). "frame6" (needs
+    # input.backbone_input=utonia): 6 numbers, residuals on the input point's normal and on a tangent
+    # (models/point_model.py `frame6_to_quat`); at zero output the frame of the input normal.
+    rot_param: str = "quat"
+    # (041) Spatial neck between the per-point fusion and the output linears. "none": the model before.
+    # "utonia" (needs a Utonia backbone, input.image_stream_fusion=geo_xattn, hidden_dim=0): one
+    # residual stream of width input.image_stream_xattn_dim from the fusion's query to the heads (no
+    # image projection, no [g | img] concat, no head MLP), updated by Utonia's own blocks (sparse conv
+    # + serialized patch attention with RoPE + MLP, from scratch) on the fused points, voxelized at
+    # `neck_grid`: `neck_stages` local stages of `neck_local_depth` blocks (patches of `neck_patch_size`
+    # voxels) with a global stage between every two: the voxels of each `neck_global_stride`^3 cell
+    # pooled (`neck_pool`) into one token, `neck_global_depth` blocks over the tokens (one patch of
+    # `neck_global_patch_size` normally holds them all), read back per voxel. Width / heads must be a
+    # multiple of 6 (RoPE), e.g. 288 / 8. RoPE reads the coordinates x `neck_rope_scale` (tokens:
+    # `neck_global_rope_scale`). Each block is one gradient checkpoint (`neck_checkpoint`).
+    # See models/spatial_neck.py.
+    neck: str = "none"
+    # Blocks without convolution (attention + MLP only; the user's choice 2026-12-04). True = Utonia's full
+    # Block with its sparse 3x3x3 conv positional encoding (27 x width^2 parameters per block).
+    neck_conv: bool = False
+    # Width of the neck's blocks (0 = the stream's width): Linear in / out around the neck when it differs.
+    # neck_dim / neck_heads must be a multiple of 6. 120 / 4 heads: the whole neck is ~1.29 M parameters.
+    neck_dim: int = 120
+    neck_heads: int = 4
+    neck_stages: int = 3
+    neck_local_depth: int = 2
+    neck_global_depth: int = 2
+    # Voxel of the neck = Utonia's own (backbone.grid_size, 0.04): 8 x 8 x 8 voxels per 0.32 cell.
+    neck_grid: float = 0.04
+    neck_global_stride: int = 8
+    neck_patch_size: int = 1024
+    neck_global_patch_size: int = 8192
+    neck_mlp_ratio: float = 2.0
+    neck_rope_base: float = 10.0
+    neck_rope_scale: float = 7.5
+    neck_global_rope_scale: float = 1.0
+    neck_pool: str = "max"
+    neck_checkpoint: bool = True
 
 
 @dataclass
@@ -816,6 +858,8 @@ class Trainer:
             image_fusion=in_cfg.get("image_stream_fusion", "concat"),
             image_level_channels=self._image_level_channels(),
             image_xattn=self._image_xattn_cfg(),
+            neck=self._neck_cfg(),
+            rot_param=self.cfg.head.rot_param,
             feature_mlp_dim=self.cfg.input.feature_mlp_dim,
             feature_mlp_layers=self.cfg.input.feature_mlp_layers,
             pos_encoding=in_cfg.pos_encoding,
@@ -857,6 +901,16 @@ class Trainer:
             n = sum(p.numel() for p in self.model.image_xattn.parameters()) / 1e6
             print(f"(040) image stream fusion geo_xattn: levels {self._image_level_channels()}, "
                   f"{self._image_xattn_cfg()}, {n:.2f}M params")
+        if self.is_main and self.model.neck is not None:
+            neck = self.model.neck
+            n = sum(p.numel() for p in neck.parameters()) / 1e6
+            n_conv = sum(p.numel() for p in neck.parameters() if p.ndim == 5) / 1e6
+            print(f"(041) spatial neck ({'Utonia blocks' if neck.conv else 'attention blocks, no conv'}): stream "
+                  f"{neck.dim}, neck width {neck.width}, {self._neck_cfg()}, "
+                  f"{n:.2f}M params (sparse-conv kernels {n_conv:.2f}M); rotation {self.cfg.head.rot_param}, "
+                  f"offset_sigma_mult {self.cfg.head.offset_sigma_mult:g}")
+        if self.cfg.head.offset_sigma_mult > 0 and (self.cfg.head.scale_ref != "knn" or self.cfg.head.max_offset <= 0):
+            raise ValueError("head.offset_sigma_mult needs head.scale_ref=knn and head.max_offset > 0")
         if self.cfg.trainer.grad_checkpoint:
             blocks = [m for m in self.model.backbone.modules() if isinstance(m, Block)]
             for block in blocks:
@@ -920,6 +974,22 @@ class Trainer:
                     layers=c.image_stream_xattn_layers, mlp_ratio=c.image_stream_xattn_mlp_ratio,
                     self_layers=c.image_stream_xattn_self_layers, chunk=c.image_stream_xattn_chunk,
                     grad_checkpoint=c.image_stream_xattn_checkpoint)
+
+    def _neck_cfg(self):
+        """(041) kwargs of `UtoniaNeck` from `head.neck*`, or None (no neck: the model before)."""
+        h = self.cfg.head
+        if h.neck == "none":
+            return None
+        if h.neck != "utonia":
+            raise ValueError(f"head.neck must be none or utonia, got {h.neck!r}")
+        if self._utonia_cfg() is None or self.cfg.input.get("image_stream_fusion", "concat") != "geo_xattn":
+            raise ValueError("head.neck=utonia needs a Utonia backbone and input.image_stream_fusion=geo_xattn")
+        return dict(heads=h.neck_heads, stages=h.neck_stages, local_depth=h.neck_local_depth,
+                    global_depth=h.neck_global_depth, grid_size=h.neck_grid, global_stride=h.neck_global_stride,
+                    patch_size=h.neck_patch_size, global_patch_size=h.neck_global_patch_size,
+                    mlp_ratio=h.neck_mlp_ratio, rope_base=h.neck_rope_base, rope_scale=h.neck_rope_scale,
+                    global_rope_scale=h.neck_global_rope_scale, pool=h.neck_pool,
+                    grad_checkpoint=h.neck_checkpoint, conv=h.neck_conv, neck_dim=h.neck_dim or None)
 
     def _debug_step(self):
         """(038) `trainer.log_debug_grads`, every `log_debug_every` steps (and a log step, so they are printed)."""
@@ -1192,6 +1262,11 @@ class Trainer:
             # image features and stay on AdamW unless muon_extend (as the image MLP's first layer).
             hidden += [(f"image_xattn.{n}", m) for n, m in model.image_xattn.named_modules()
                        if isinstance(m, nn.Linear) and not n.startswith("level_proj.")]
+        neck = getattr(model, "neck", None)
+        if neck is not None:
+            # (041) Every Linear of the neck is hidden (d -> d): the blocks' conv-PE Linear, fused qkv
+            # (-> muon_qkv), attention / MLP Linears, the pooling and read-back projections.
+            hidden += [(f"neck.{n}", m) for n, m in neck.named_modules() if isinstance(m, nn.Linear)]
         # (039) optimizer.muon_extend: Muon on every weight it can take (see OptimizerConfig).
         extend = opt_cfg.get("muon_extend", False)
         x_conv, x_enc_conv, x_cnx = [], [], []   # flattened-conv / Utonia conv / ConvNeXt Muon weights
@@ -1207,6 +1282,15 @@ class Trainer:
                         raise ValueError(f"optimizer.muon_extend: sparse conv {n} has weight {tuple(w.shape)}, "
                                          f"expected [out, k, k, k, in] (spconv FILTER_HWIO=False)")
                     x_enc_conv.append(w)
+            if neck is not None:   # (041) the neck blocks' sparse-conv kernels, flattened, at the main Muon LR
+                for n, m in neck.named_modules():
+                    w = getattr(m, "weight", None)
+                    if w is None or w.ndim != 5 or not hasattr(m, "kernel_size"):
+                        continue
+                    if tuple(w.shape) != (m.out_channels, *m.kernel_size, m.in_channels):
+                        raise ValueError(f"optimizer.muon_extend: neck sparse conv {n} has weight {tuple(w.shape)}, "
+                                         f"expected [out, k, k, k, in] (spconv FILTER_HWIO=False)")
+                    x_conv.append(w)
             if model.image_mlp is not None:
                 first = next(m for m in model.image_mlp.modules() if isinstance(m, nn.Linear))
                 hidden.append(("image_mlp.0", first))
@@ -1271,7 +1355,7 @@ class Trainer:
         # (036) Fusion MLPs (head_mlp, image_mlp): their weight matrices with their own weight decay.
         fusion_groups, fusion_wd = [], opt_cfg.fusion_weight_decay
         if fusion_wd is not None:
-            fusion = {id(m.weight) for mlp in (model.head_mlp, model.image_mlp, model.image_xattn) if mlp is not None
+            fusion = {id(m.weight) for mlp in (model.head_mlp, model.image_mlp, model.image_xattn, neck) if mlp is not None
                       for m in mlp.modules() if isinstance(m, nn.Linear)}
             f_muon, muon = [p for p in muon if id(p) in fusion], [p for p in muon if id(p) not in fusion]
             f_adamw, adamw = [p for p in adamw if id(p) in fusion], [p for p in adamw if id(p) not in fusion]
@@ -1739,7 +1823,7 @@ class Trainer:
             # (038) debug monitors (trainer.log_debug_grads): stem gradient / gain, loss-term gradients.
             **debug,
             **{k: v for k, v in parts[0].items() if k.startswith("lossgrad/")},
-            **{k: mean(k) for k in parts[0] if k.startswith(("trunk_grad/", "shn_", "offset_bound_", "utonia_"))},
+            **{k: mean(k) for k in parts[0] if k.startswith(("trunk_grad/", "shn_", "offset_bound_", "utonia_", "neck_"))},
             **({k: mean(k) for k in ("pos_radius", "pe_proj_norm") if k in parts[0]}),
             # Sky points (`input.sky`): count per forward, their mean opacity / scale.
             **({k: mean(k) for k in ("num_sky", "sky_opacity_mean", "sky_scale_mean") if all(k in p for p in parts)}),
@@ -1811,6 +1895,8 @@ class Trainer:
             # Scene-frame distances (before augmentation) x the augmentation scale.
             offset_bound = self._offset_bound(self.scenes[int(batch["scene"][0])], scene_coord, ref, feat, aug_scale)
             point["offset_bound"] = offset_bound
+        if self.cfg.head.offset_sigma_mult > 0:
+            offset_bound = point["offset_bound"] = self._offset_bound_sigma(offset_bound, log_scale_ref)
         self._tick("prep")
         num_ref_views = None
         if ref is not None:
@@ -1990,6 +2076,17 @@ class Trainer:
             bound = torch.where(feat[:, -1] > 0.5, torch.full_like(bound, head.max_offset), bound)
         return bound * float(scale)
 
+    def _offset_bound_sigma(self, bound, log_scale_ref):
+        """`head.offset_sigma_mult` (041): each point's offset bound [N] = min(mult x its reference
+        scale (kNN spacing, `log_scale_ref`, already x the augmentation scale), `bound`); `bound` None =
+        the constant `head.max_offset`."""
+        if log_scale_ref is None:
+            raise ValueError("head.offset_sigma_mult needs head.scale_ref=knn")
+        sigma = self.cfg.head.offset_sigma_mult * torch.exp(log_scale_ref.float())
+        if bound is None:
+            return sigma.clamp(max=self.cfg.head.max_offset)
+        return torch.minimum(sigma, bound.float())
+
     def _split_head_prepare(self, leaves, feat):
         """Before the model's backward (`head.split`): reset the gradient taps and, with
         `head.shn_trunk_cap`, set shN's factor so that its gradient into the shared
@@ -2030,6 +2127,11 @@ class Trainer:
         stats = {f"trunk_grad/{k}": math.sqrt(v) / weight for k, v in model.trunk_grad_sq.items()}
         if getattr(model.backbone, "last_num_voxels", None) is not None:
             stats["utonia_voxels"] = float(model.backbone.last_num_voxels)
+        neck = getattr(model, "neck", None)
+        if neck is not None and neck.last_num_voxels is not None:   # (041)
+            stats["neck_voxels"] = float(neck.last_num_voxels)
+            if neck.last_num_tokens is not None:
+                stats["neck_tokens"] = float(neck.last_num_tokens)
         with torch.no_grad():
             stats["shn_weight_norm"] = model.heads["shN"].weight.norm().item()
         return stats
@@ -2203,6 +2305,8 @@ class Trainer:
         self._utonia_input(point, coord, feat_in, normals, None, getattr(scene, "utonia_scale", 1.0))
         if self.cfg.head.offset_bound_frac > 0:
             point["offset_bound"] = self._offset_bound(scene, coord, ref, feat)
+        if self.cfg.head.offset_sigma_mult > 0:
+            point["offset_bound"] = self._offset_bound_sigma(point.get("offset_bound"), log_scale_ref)
         if ref is not None:
             # Eval views are held-out views: never a reference view, nothing to exclude.
             with torch.no_grad():
@@ -2301,7 +2405,7 @@ class Trainer:
                 {"step": step, **{f"train/{k}": metrics[k] for k in ("loss", "l1", "ssim", "perceptual", "psnr", "lr", "reg", "scale_mean", "scale_max", "scale_num_big", "opacity_mean", "offset_abs_mean", "offset_sat_frac", "mem_gib", "mem_reserved_gib", "step_time", "muon_skipped", "muon_peak_rms") if k in metrics},
                  # (036) split-head monitors
                  **{f"train/{k}": v for k, v in metrics.items()
-                    if k.startswith(("gradnorm/", "trunk_grad/", "shn_", "offset_bound_", "utonia_", "fullres/", "lossgrad/"))}}
+                    if k.startswith(("gradnorm/", "trunk_grad/", "shn_", "offset_bound_", "utonia_", "neck_", "fullres/", "lossgrad/"))}}
             )
         if "image" in metrics:
             caption = f"{metrics['image_scene']} | GT | render" if metrics.get("image_scene") else "GT | render"

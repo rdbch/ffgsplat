@@ -1921,6 +1921,126 @@ img = Linear(LN(q))                                  256 -> image_stream_out (38
 
 ---
 
+## 2026-12-03 · 041 — spatial neck (Utonia's patch attention, no conv, 1.29 M) instead of the head MLP (implemented, not run)
+
+**Why.** After the fusion every point is decided on its own (head MLP 768 → 512 + six Linears): no point
+sees another point's fused feature. 034f's TTO ceiling points at the network. Design discussion
+2026-12-03 (paper Stage 2, the user's schema `docs/ffgsplat_proposed_schema.pdf`); the user chose
+Utonia's own blocks for the neck. Diagram: https://claude.ai/artifact/6X7dRJmALakc7zwiTt2btr
+(updated 2026-12-04 to 041 as implemented).
+
+**1. `head.neck=utonia`** (`models/spatial_neck.py` `UtoniaNeck`; needs a Utonia backbone,
+`input.image_stream_fusion=geo_xattn`, `head.hidden_dim=0`). One residual stream of width
+`input.image_stream_xattn_dim` (288) from the fusion's query to the heads:
+
+```
+h0 = Linear(LN([g | extra]))                      g = Utonia hypercolumn 256 + skip 128
+2 x cross-attention over the 6 image-level tokens (040)   -> h [N, 288]; no view: h0 + learned vector
+v  = mean of h per 0.04 voxel (Utonia's grid)     [Nv, 288]
+x  = Linear 288 -> 120 (v)                         the neck's own width, 4 heads x 30
+L G L G L on x:  L = 2 attention blocks: x += Attn(LN x) (Utonia's SerializedAttention: patches of 1024 voxels,
+                     3-D RoPE, flash); x += MLP(LN x) (120 -> 240 -> 120). NO convolution.
+                 G = voxels of each 0.32 cell (8^3 voxels) -> one token (Linear, max, LN, GELU), 2 blocks over all tokens
+                     (one patch of 8192), x += Linear(LN(token))[cell]
+h  = h + Linear 120 -> 288 (x - x_in)[voxel];  LN(h) -> six output Linears (scales 3, rotation 6, opacity 1, sh0 3, shN 45, offsets 3)
+```
+
+- Removed with the flag: image output projection 256 → 384, the [g | img] concat and its two LayerNorms,
+  the head MLP. `LevelCrossAttention(out_channels=None)` returns the state for every point.
+- Width: Utonia's 3-D RoPE needs width / heads to be a multiple of 6, so 256 is not possible with 8 heads;
+  288 = 8 x 36 (240 = 8 x 30 is the cheaper option). RoPE reads the coordinates x 7.5 (0.3 rad per voxel at
+  the top frequency; tokens x 1).
+- Voxel = Utonia's (`backbone.grid_size`, 0.04; user's choice 2026-12-04, first written at 0.01): the
+  submit script takes `NECK_GRID` from `UTONIA_GRID` and keeps the G cells at 0.32 (stride 8). Per forward
+  (133 scenes): median 142k voxels (p90 260k, max 377k) instead of 601k at 0.01, so about 4x fewer rows
+  (memory and time of the neck); 7.3 points per voxel and only 7 % of points alone in theirs (42 % at
+  0.01), so almost every point shares its neck update with neighbours on top of its own h. The grid is
+  anchored at the cloud's minimum, so the voxels have Utonia's size but not its exact boundaries.
+- Each Block and each G stage is one gradient checkpoint; orders shuffled once per forward (as Utonia).
+- No conv, narrow neck (user, 2026-12-04: "no conv... just the attention"; the paper's neck is ~1.3 M). First
+  written with Utonia's full `Block` at width 288: 30.2 M parameters, 74 % of them in the ten 3^3 sparse-conv
+  kernels. Now `head.neck_conv=false` (blocks = Utonia's `SerializedAttention` + `MLP` only), `head.neck_dim=120`,
+  `head.neck_heads=4`: one block 0.117 M, ten blocks 1.165 M, pooling / read-back 0.059 M, Linear in / out
+  0.069 M = **1.29 M** (formula). `neck_conv=true` + `neck_dim=0` gives the 30 M version back.
+- Optimizer: neck Linears → Muon (qkv → `muon_qkv`); the non-qkv ones are in `fusion_weight_decay`.
+- Stream ablation with the neck: "image" = no point reads its image (h = h0 + the no-view vector),
+  "point" = g zeroed before the query (coordinates still reach the neck).
+
+**2. `head.rot_param=frame6`.** The rotation head predicts 6 numbers: n = normalize(input normal + Δn),
+t = a fixed tangent + Δt made orthogonal to n, R = [t | n x t | n] → unit quaternion. At zero output the
+Gaussian's z axis is the input PCA normal (e_z where the normal is missing).
+
+**3. `head.offset_sigma_mult=4`.** Offset bound = min(4 x the point's kNN spacing, the 036 bound).
+
+**Backward compatibility.** Defaults (`neck=none`, `rot_param=quat`, `offset_sigma_mult=0`) build the model
+before: no new modules or state-dict keys, same init order; flags live in `head.*`, so the scene-cache key
+is unchanged. Backups: `backups/pre041_20261203/`.
+
+**Files.** New: `models/spatial_neck.py`, `scripts/041_check_neck.py` (+ `jobs/check_041.slurm`: neck,
+fusion state mode, frame6, flag off = pre-041 model, init = input cloud, `--bench` at 1.13 M points),
+`jobs/ffgsplat_041_submit.sh` (2422's recipe + the flags; `MODE=smoke` = 30 steps on 1 H200; switches
+`NECK_DIM / _WIDTH / _HEADS / _CONV / _STAGES / _LOCAL_DEPTH / _GLOBAL_DEPTH / _GRID / _GLOBAL_STRIDE / _PATCH / _POOL`, `ROT_PARAM`,
+`OFFSET_SIGMA`). Edited: `models/image_fusion.py`, `models/point_model.py`, `core/trainer.py`.
+
+**Smoke (job 2447, 2026-12-04; 1 x H200, Utonia-base, 120 scenes, 30 steps, no-conv neck 120 wide):** completed,
+exit 0, 4 min 39 s. Trainer printout: neck 1.29 M params, no conv kernels; fusion 1.71 M (288 wide); optimizer
+groups as designed (`muon` 15 matrices of which the neck's 10 fused qkv; `fusion_muon` 2.54 M = fusion + the
+neck's other Linears). Peak allocated **51.3 GiB** (reserved 58.3) vs 60.5 (63.6) in 040's smoke 2421; step
+time once Utonia trains 4.2–4.9 s vs 3.7–4.7 s. Neck voxels = Utonia's count (49k–351k per forward), tokens
+831–10.7k (one logged step above the 8192 patch). Offsets: bound mean 0.03–0.08 (2422: ~0.15), 4–13 % of it
+used, none saturated in 30 steps. `gradnorm/head_quats` ~0.001 (frame6 head: near-isotropic Gaussians at the
+start). Memory / stability only; the check job (`jobs/check_041.slurm`) has not run. Memory: 2422 peaks at 98.6 GiB allocated on its
+largest steps (median 45); with 0.04 voxels and width 120 the neck's rows are small (median 142k x 120):
+estimated +2–4 GiB, unmeasured. Three changes at once (neck, rotation, offset bound).
+
+---
+
+## 2026-12-04 · DL3DV-2K merged + 041 config for it (data + config, nothing run)
+
+`python3 jobs/dl3dv_merge.py --batch 2k --base dl3dv_1k133 --out dl3dv_2k133`: 978 of the 980 2K scenes have
+points + DA3 check (missing 1ca90e62, d26afc87); 3912 symlinks into the merged roots; new split
+`data/splits/dl3dv_2k133.json`: train 2077 (120 benchmark + 979 1K + 978 2K), same 10 eval_seen + 13
+eval_unseen. GPU decode check 2414: 0 failed. Config: `jobs/ffgsplat_041_2k_submit.sh` = the 041 run on this
+split (MEM 384G; refuses to submit while normals / kNN are missing). Still to do for the 978 new scenes:
+normals + kNN (`FULL1K=1 SPLIT_NAME=dl3dv_2k133 sbatch --time=24:00:00 jobs/prep_036_nosky.slurm`), scene
+cache (built at the first start). At 20k steps the 2K run gives ~38 visits per scene (1K: ~73).
+
+**Prep + launch (2026-12-04).** Normals + kNN for the 978 new scenes: job 2448 (132 CPUs, 44 scenes in
+parallel), 28 min, 2090 / 2090 each, no failures. **Run: job 2449** = `bash jobs/ffgsplat_041_2k_submit.sh`
+(041 model with all three changes: no-conv neck 1.29 M, frame6 rotation, offset bound 4 sigma; 2 x H200,
+4 scenes per update, LR 4e-4, 20k steps, eval / save every 1000, PERC_LAMBDA=0.5, MUON_EXTEND=1). Startup:
+scene cache for the 978 new scenes built in-job in 194–198 s (2 ranks x 16 processes), 2090 scenes read in
+43 s, 142.4 GiB of points memory-mapped. First steps: 43 GiB allocated, ~8.5 s / step with Utonia frozen.
+No 041 run on the 1K split exists, so against 2422 this changes model and data together.
+
+**Relaunch with perceptual weight 0.2 (2026-12-04, user).** 2449 cancelled at step ~70 (no checkpoint);
+**job 2450** = the same run with `PERC_LAMBDA=0.2` (run name `…_perc0.2hbf16_…_dl3dv2k133_…`). Why: in 2422
+(weight 0.5) the perceptual term's gradient on the render is ~2.4x that of L1 + SSIM together (norms
+6.0e-3 vs 0.64e-3 and 2.2e-3; `lossgrad/perc_share` 0.80–0.83, cosine with L1 + SSIM 0.15), stable over
+16k steps; 0.2 makes the two about equal. Untested choice: no pair of runs differs only in this weight.
+Against 2422, 2450 now changes model, data and the loss weight.
+
+**Back to 0.5 (2026-12-04, user).** 2450 cancelled at step ~75 (no checkpoint); **job 2451** = the same run
+with the default `PERC_LAMBDA=0.5` (as 2422). So 2451 differs from 2422 in the model (041) and the data (2K)
+only. The 0.2 question stays open (untested).
+
+**Predictions for 2451 (written 2026-12-04 at step ~465, before any eval).** Anchor: 2422 (040, 1K) unseen
+18.21 / 19.28 / 19.71 / 20.20 / 20.41 at 1k / 2k / 4k / 10k / 16k, seen 21.63 at 16k (gap 1.22), expected to
+end near 20.45 / 21.7. Early train PSNR of 2451 is +1.0 dB over 2422 (steps 100–300, standard error 0.33).
+
+| metric at 20k | prediction |
+|---|---|
+| unseen PSNR | 20.5 – 21.0 (most likely ~20.7) |
+| unseen LPIPS | 0.315 – 0.325 |
+| seen PSNR | 21.0 – 21.6 (below 2422: ~38 visits per scene instead of ~73) |
+| seen − unseen | 0.5 – 0.8 dB |
+| unseen at 1k / 2k | 18.5 – 19.1 / 19.4 – 19.8 (early lead mostly kept at 1k, shrinking after) |
+
+Fail signals: unseen at 4k not above 2422's 19.71 → the early lead was scene mix / speed only; `offset_sat_frac`
+rising past ~10 % → the 4-sigma offset bound is holding it back. Model, data and scene mix are confounded.
+
+---
+
 
 ---
 

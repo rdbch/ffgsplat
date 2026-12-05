@@ -11,6 +11,11 @@ Per point with a usable reference view:
 sky flag); usually none. Points without a view (no-view flag 1) never enter the attention: their
 img is a learned vector (`noview`, zero at init), so no fully-masked softmax.
 
+(041) `out_channels=None` ("state" mode, for `head.neck`): no output projection; the result is the
+d-wide residual stream itself, for every point: the state after the cross-attention blocks for points
+with a view, and h0 + `noview` (h0 = the query projection, `noview` [d], zero at init) for points
+without one. `forward(..., drop_image=True)` treats every point as without a view (stream ablation).
+
 Memory: runs over the valid points in chunks of `chunk`, each one gradient checkpoint (only the
 chunk's inputs are kept for backward; the K x d tokens are recomputed).
 """
@@ -71,15 +76,20 @@ class LevelCrossAttention(nn.Module):
         self.query_proj = nn.Linear(geom_channels + self.extra_channels, dim)
         self.self_blocks = nn.ModuleList([_Block(dim, heads, mlp_ratio, cross=False) for _ in range(self_layers)])
         self.cross_blocks = nn.ModuleList([_Block(dim, heads, mlp_ratio, cross=True) for _ in range(layers)])
-        self.out_norm = nn.LayerNorm(dim)
-        self.out_proj = nn.Linear(dim, out_channels)
+        # (041) out_channels=None: return the d-wide state (no output projection; see the module docstring).
+        self.out_norm = self.out_proj = None
+        if out_channels is not None:
+            self.out_norm = nn.LayerNorm(dim)
+            self.out_proj = nn.Linear(dim, out_channels)
+        else:
+            out_channels = dim
         self.noview = nn.Parameter(torch.zeros(out_channels))
         self.out_channels = out_channels
         self.chunk = chunk
         self.grad_checkpoint = grad_checkpoint
 
     def _run(self, geom, levels):
-        """geom [n, G (+extra)], levels [n, sum(level_channels)] -> [n, out]."""
+        """geom [n, G (+extra)], levels [n, sum(level_channels)] -> [n, out] (state mode: [n, d])."""
         parts = levels.split(self.level_channels, dim=1)
         t = torch.stack([p(nm(x)) for x, nm, p in zip(parts, self.level_norms, self.level_proj)], dim=1)
         t = t + self.level_emb.to(t.dtype)
@@ -88,11 +98,14 @@ class LevelCrossAttention(nn.Module):
         q = self.query_proj(self.query_norm(geom))[:, None]
         for blk in self.cross_blocks:
             q = blk(q, t)
+        if self.out_proj is None:
+            return q[:, 0]
         return self.out_proj(self.out_norm(q[:, 0]))
 
-    def forward(self, geom, image_feat):
+    def forward(self, geom, image_feat, drop_image=False):
         """geom [N, G]: the point stream (before fusion_norm); image_feat [N, extra + sum(levels) + 1]
-        = [extra | level samples | no-view flag] -> [N, out]."""
+        = [extra | level samples | no-view flag] -> [N, out]. `drop_image` (state mode only): no point
+        reads its image."""
         E, C = self.extra_channels, sum(self.level_channels)
         if image_feat.shape[1] != E + C + 1:
             raise ValueError(f"image_feat has {image_feat.shape[1]} channels, expected {E} + {C} + 1")
@@ -100,7 +113,21 @@ class LevelCrossAttention(nn.Module):
         q_in = torch.cat([geom, image_feat[:, :E].to(geom.dtype)], dim=1) if E else geom
         levels = image_feat[:, E:E + C].to(geom.dtype)
         valid = (flag < 0.5).nonzero().squeeze(1)
-        out = self.noview.to(geom.dtype).expand(geom.shape[0], -1).clone()
+        if self.out_proj is None:
+            # State mode: points without a view keep h0 (the query projection) + the learned vector.
+            if drop_image:
+                valid = valid[:0]
+                missing = torch.arange(geom.shape[0], device=geom.device)
+            else:
+                missing = (flag >= 0.5).nonzero().squeeze(1)
+            out = geom.new_zeros(geom.shape[0], self.out_channels)
+            if missing.numel():
+                h0 = self.query_proj(self.query_norm(q_in[missing])) + self.noview.to(geom.dtype)
+                out = out.index_copy(0, missing, h0.to(out.dtype))
+        elif drop_image:
+            raise ValueError("drop_image needs the state mode (out_channels=None)")
+        else:
+            out = self.noview.to(geom.dtype).expand(geom.shape[0], -1).clone()
         track = torch.is_grad_enabled() and self.grad_checkpoint
         for i in range(0, valid.numel(), self.chunk):
             idx = valid[i:i + self.chunk]

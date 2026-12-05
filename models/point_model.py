@@ -38,6 +38,50 @@ class _GradTap(torch.autograd.Function):
         return (grad if scale == 1.0 else grad * scale), None, None
 
 
+def _rotmat_to_quat(R: torch.Tensor) -> torch.Tensor:
+    """Rotation matrices [N, 3, 3] -> unit quaternions [N, 4] (w, x, y, z), the branch with the
+    largest denominator per row (as pytorch3d's `matrix_to_quaternion`; finite gradients)."""
+    m00, m01, m02 = R[:, 0, 0], R[:, 0, 1], R[:, 0, 2]
+    m10, m11, m12 = R[:, 1, 0], R[:, 1, 1], R[:, 1, 2]
+    m20, m21, m22 = R[:, 2, 0], R[:, 2, 1], R[:, 2, 2]
+    # 4 * q_i^2 for i = w, x, y, z; sqrt with a zero (not infinite) gradient at 0.
+    sq = torch.stack([1.0 + m00 + m11 + m22, 1.0 + m00 - m11 - m22,
+                      1.0 - m00 + m11 - m22, 1.0 - m00 - m11 + m22], dim=-1)
+    q_abs = torch.zeros_like(sq)
+    pos = sq > 0
+    q_abs[pos] = torch.sqrt(sq[pos])
+    cand = torch.stack([
+        torch.stack([q_abs[:, 0] ** 2, m21 - m12, m02 - m20, m10 - m01], dim=-1),
+        torch.stack([m21 - m12, q_abs[:, 1] ** 2, m10 + m01, m02 + m20], dim=-1),
+        torch.stack([m02 - m20, m10 + m01, q_abs[:, 2] ** 2, m12 + m21], dim=-1),
+        torch.stack([m10 - m01, m20 + m02, m21 + m12, q_abs[:, 3] ** 2], dim=-1),
+    ], dim=-2)                                                   # [N, 4 candidates, 4]
+    cand = cand / (2.0 * q_abs[..., None].clamp_min(0.1))
+    best = q_abs.argmax(dim=-1)                                   # q_abs.max() >= 1 for a rotation
+    return cand[torch.arange(R.shape[0], device=R.device), best]
+
+
+def frame6_to_quat(raw: torch.Tensor, normal: torch.Tensor) -> torch.Tensor:
+    """(041, `head.rot_param=frame6`) Rotation from a normal and a second vector, both predicted as
+    residuals: n = normalize(n_in + raw[:, :3]) with n_in the input point's unit normal (e_z where it is
+    missing / zero), t = normalize of (t0 + raw[:, 3:]) made orthogonal to n (Gram-Schmidt) with t0 a
+    fixed tangent of n_in, b = n x t; R = [t | b | n] (the Gaussian's local z axis is the normal).
+    Returns unit quaternions [N, 4] (w, x, y, z). At zero output: the input point's normal frame."""
+    raw, normal = raw.float(), normal.float()
+    ez = normal.new_tensor([0.0, 0.0, 1.0])
+    ex = normal.new_tensor([1.0, 0.0, 0.0])
+    has = normal.norm(dim=-1, keepdim=True) > 0.5
+    n_in = torch.where(has, F.normalize(normal, dim=-1), ez.expand_as(normal))
+    # A fixed tangent of n_in: e_x made orthogonal to it (e_y... where n_in is close to e_x: use e_z).
+    helper = torch.where(n_in[:, :1].abs() < 0.9, ex.expand_as(n_in), ez.expand_as(n_in))
+    t0 = F.normalize(helper - (helper * n_in).sum(-1, keepdim=True) * n_in, dim=-1)
+    n = F.normalize(n_in + raw[:, :3], dim=-1, eps=1e-6)
+    t = t0 + raw[:, 3:]
+    t = F.normalize(t - (t * n).sum(-1, keepdim=True) * n, dim=-1, eps=1e-6)
+    b = torch.cross(n, t, dim=-1)
+    return _rotmat_to_quat(torch.stack([t, b, n], dim=-1))
+
+
 class LitePtGSModel(nn.Module):
     """LitePT backbone + a per-point linear head predicting Gaussian Splatting
     parameters for every input point.
@@ -75,6 +119,16 @@ class LitePtGSModel(nn.Module):
     concatenated with [backbone output | skip] for the head, each stream
     LayerNorm-ed first with `fusion_norm`. `zero_stream` ("image" / "point",
     set from outside for an ablation eval) replaces that stream by zeros.
+
+    `neck` (041, `head.neck=utonia`; needs a Utonia backbone, `image_fusion="geo_xattn"` and
+    `hidden_dim=0`): one residual stream of the fusion's width d from the fusion's query to the
+    heads. The cross-attention returns its d-wide state (no output projection, no [g | img] concat,
+    no fusion norms, no head MLP), `UtoniaNeck` (models/spatial_neck.py: Utonia blocks on the fused
+    points, local stages with pooled global stages between them) updates it, and the output linears
+    read `LayerNorm(h)`. Stream ablation: "image" = no point reads its image, "point" = the point
+    stream g is zeroed before the query. `rot_param="frame6"`: the rotation head predicts 6 numbers
+    (residuals on the input normal and on a tangent, `frame6_to_quat`) instead of a free quaternion;
+    the "quats" output is then a unit quaternion.
     """
 
     # Output groups of the GS head, in `split` order (the split head's module names).
@@ -117,6 +171,8 @@ class LitePtGSModel(nn.Module):
         image_fusion: str = "concat",
         image_level_channels: Optional[List[int]] = None,
         image_xattn: Optional[Dict[str, Any]] = None,
+        neck: Optional[Dict[str, Any]] = None,
+        rot_param: str = "quat",
     ):
         super().__init__()
         if backbone_input not in ("default", "utonia"):
@@ -232,12 +288,18 @@ class LitePtGSModel(nn.Module):
                 raise ValueError(f"image_fusion=geo_xattn: {image_channels} image channels < levels "
                                  f"{sum(image_level_channels)} + flag")
             image_out = image_out or image_dim
-            self.image_xattn = LevelCrossAttention(image_level_channels, extra, out_channels,
-                                                   out_channels=image_out, **(image_xattn or {}))
-            if fusion_norm:
-                self.point_norm = nn.LayerNorm(out_channels)
-                self.image_norm = nn.LayerNorm(image_out)
-            out_channels += image_out
+            if neck is not None:
+                # (041) The cross-attention's state is the stream: no output projection, concat or norms.
+                self.image_xattn = LevelCrossAttention(image_level_channels, extra, out_channels,
+                                                       out_channels=None, **(image_xattn or {}))
+                out_channels = self.image_xattn.out_channels
+            else:
+                self.image_xattn = LevelCrossAttention(image_level_channels, extra, out_channels,
+                                                       out_channels=image_out, **(image_xattn or {}))
+                if fusion_norm:
+                    self.point_norm = nn.LayerNorm(out_channels)
+                    self.image_norm = nn.LayerNorm(image_out)
+                out_channels += image_out
         elif backbone_input == "utonia":
             layers, width = [], image_channels
             # Hidden layers `image_dim` wide; the last one `image_out` (default image_dim).
@@ -253,12 +315,29 @@ class LitePtGSModel(nn.Module):
                 self.point_norm = nn.LayerNorm(out_channels)
                 self.image_norm = nn.LayerNorm(image_out)
             out_channels += image_out
+        # (041) Spatial neck on the fused stream (see the class docstring). Only created when on.
+        self.neck = self.neck_norm = None
+        if neck is not None:
+            if self.image_xattn is None or utonia_cfg is None:
+                raise ValueError("head.neck needs a Utonia backbone and input.image_stream_fusion=geo_xattn")
+            if hidden_dim > 0:
+                raise ValueError("head.neck: the heads read the stream directly, set head.hidden_dim=0")
+            from models.spatial_neck import UtoniaNeck
+            self.neck = UtoniaNeck(out_channels, repo=utonia_cfg.get("repo", "/projects/hpc/radub/GitHub/Utonia"),
+                                   **neck)
+            self.neck_norm = nn.LayerNorm(out_channels)
         self.head_mlp = None
         if hidden_dim > 0:
             self.head_mlp = nn.Sequential(nn.Linear(out_channels, hidden_dim), nn.GELU())
             out_channels = hidden_dim
 
-        self.split = [3, 4, 1, 3, self.num_sh_rest * 3]
+        # (041) rot_param="frame6": 6 rotation outputs (normal + tangent residuals) instead of a quaternion.
+        if rot_param not in ("quat", "frame6"):
+            raise ValueError(f"rot_param must be quat or frame6, got {rot_param!r}")
+        if rot_param == "frame6" and backbone_input != "utonia":
+            raise ValueError("rot_param=frame6 needs backbone_input=utonia (the input normals)")
+        self.rot_param = rot_param
+        self.split = [3, 6 if rot_param == "frame6" else 4, 1, 3, self.num_sh_rest * 3]
         self.head = nn.Linear(out_channels, sum(self.split))
         # `_GradTap` state (split head only): see its docstring.
         self.record_trunk_grad = False
@@ -274,8 +353,9 @@ class LitePtGSModel(nn.Module):
         # With a reference scale the residual starts at 0 (scale = s_ref). The
         # raw output is multiplied by `scale_gain` in `forward`.
         bias[0:3] = 0.0 if scale_ref != "none" else math.log(init_scale / (max_scale - init_scale)) / scale_gain
-        bias[3] = 1.0
-        bias[7] = math.log(init_opacity / (1.0 - init_opacity))
+        if rot_param == "quat":
+            bias[3] = 1.0   # identity quaternion (w); frame6: zero residuals = the input normal's frame
+        bias[sum(self.split[:2])] = math.log(init_opacity / (1.0 - init_opacity))
         with torch.no_grad():
             self.head.bias.copy_(bias)
             # `shN` exactly zero until trained: rendered below its degree it
@@ -338,6 +418,7 @@ class LitePtGSModel(nn.Module):
         # The backbone's input, kept for the skip / colour residual (LitePT
         # returns one row per input point, in the input order).
         x0 = point.feat
+        coord_in = point.coord
         if self.pe_proj is None:
             out = self.backbone(point).feat
         else:
@@ -346,7 +427,15 @@ class LitePtGSModel(nn.Module):
             out = out + self.skip_proj(x0)
         elif self.skip == "concat":
             out = torch.cat([out, self.skip_proj(x0)], dim=1)
-        if self.image_mlp is not None or self.image_xattn is not None:
+        if self.neck is not None:
+            # (041) One stream: h = fusion state (query = the point stream g), then the neck, then LN.
+            if self.zero_stream == "point":
+                out = torch.zeros_like(out)
+            elif self.zero_stream not in (None, "image"):
+                raise ValueError(f"zero_stream must be None, image or point, got {self.zero_stream!r}")
+            out = self.image_xattn(out, image_feat, drop_image=self.zero_stream == "image")
+            out = self.neck_norm(self.neck(out, coord_in))
+        elif self.image_mlp is not None or self.image_xattn is not None:
             if self.image_xattn is not None:
                 img = self.image_xattn(out, image_feat)   # the point stream is the query (before its norm)
             else:
@@ -370,6 +459,9 @@ class LitePtGSModel(nn.Module):
             taps = self.training and out.requires_grad
             tap = lambda name: _GradTap.apply(out, self, name) if taps else out
             scales, quats, opacities, sh0, shN = (self.heads[name](tap(name)) for name in self.HEAD_GROUPS)
+        if self.rot_param == "frame6":
+            # x0 = [xyz | rgb | normal]: the input normals, in the frame of `coord` (rotated with the augmentation).
+            quats = frame6_to_quat(quats, x0[:, 6:9])
         if self.color_residual:
             # Degree-0 SH of the input rgb: `rgb = 0.5 + C0 * sh0`.
             rgb = x0[:, self.rgb_offset:self.rgb_offset + 3]
