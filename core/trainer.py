@@ -813,6 +813,9 @@ class Trainer:
             fusion_norm=self.cfg.head.fusion_norm,
             utonia_cfg=self._utonia_cfg(),
             split_head=self.cfg.head.split,
+            image_fusion=in_cfg.get("image_stream_fusion", "concat"),
+            image_level_channels=self._image_level_channels(),
+            image_xattn=self._image_xattn_cfg(),
             feature_mlp_dim=self.cfg.input.feature_mlp_dim,
             feature_mlp_layers=self.cfg.input.feature_mlp_layers,
             pos_encoding=in_cfg.pos_encoding,
@@ -826,11 +829,20 @@ class Trainer:
         if in_cfg.image_source == "convnext":
             if not utonia:
                 raise ValueError("input.image_source=convnext needs input.backbone_input=utonia")
-            from models.image_encoder import ConvNeXtImageEncoder
-            self.model.image_encoder = ConvNeXtImageEncoder(
-                in_cfg.image_encoder_weights, pretrained=in_cfg.image_encoder_pretrained,
-                chunk=in_cfg.image_encoder_chunk, grad_checkpoint=in_cfg.image_encoder_checkpoint,
-                verbose=self.is_main, fullres=self._fullres_cfg()).to(self.device)
+            if self._image_encoder_arch() == "plain":
+                from models.image_encoder import PlainImageEncoder
+                self.model.image_encoder = PlainImageEncoder(
+                    in_cfg.image_encoder_plain_channels, chunk=in_cfg.image_encoder_chunk,
+                    grad_checkpoint=in_cfg.image_encoder_checkpoint, verbose=self.is_main).to(self.device)
+            else:
+                from models.image_encoder import ConvNeXtImageEncoder
+                self.model.image_encoder = ConvNeXtImageEncoder(
+                    in_cfg.image_encoder_weights, pretrained=in_cfg.image_encoder_pretrained,
+                    chunk=in_cfg.image_encoder_chunk, grad_checkpoint=in_cfg.image_encoder_checkpoint,
+                    verbose=self.is_main, fullres=self._fullres_cfg()).to(self.device)
+            if list(self.model.image_encoder.level_channels) != self._image_level_channels():
+                raise RuntimeError(f"image encoder levels {self.model.image_encoder.level_channels} != "
+                                   f"{self._image_level_channels()}")
             if self.model.image_encoder.out_channels + 1 != self._image_encoder_channels():
                 raise RuntimeError(f"image encoder: {self.model.image_encoder.out_channels} + 1 channels, the model "
                                    f"was built for {self._image_encoder_channels()}")
@@ -841,6 +853,10 @@ class Trainer:
                 torch.backends.cudnn.benchmark = True
         elif in_cfg.image_source != "none":
             raise ValueError(f"input.image_source must be none or convnext, got {in_cfg.image_source!r}")
+        if self.is_main and self.model.image_xattn is not None:
+            n = sum(p.numel() for p in self.model.image_xattn.parameters()) / 1e6
+            print(f"(040) image stream fusion geo_xattn: levels {self._image_level_channels()}, "
+                  f"{self._image_xattn_cfg()}, {n:.2f}M params")
         if self.cfg.trainer.grad_checkpoint:
             blocks = [m for m in self.model.backbone.modules() if isinstance(m, Block)]
             for block in blocks:
@@ -867,9 +883,43 @@ class Trainer:
         """Image-stream channels added by `input.image_source` (034): ConvNeXt features +
         the 'no view' flag."""
         if self.cfg.input.image_source == "convnext":
-            fullres = self._fullres_cfg()
-            return 3 + 96 + 192 + (fullres["ch"] if fullres else 0) + 1
+            return sum(self._image_level_channels()) + 1
         return 0
+
+    def _image_encoder_arch(self):
+        """(040) `input.image_encoder_arch`: convnext (the model before) or plain."""
+        c = self.cfg.input
+        arch = c.get("image_encoder_arch", "convnext")
+        if arch not in ("convnext", "plain"):
+            raise ValueError(f"input.image_encoder_arch must be convnext or plain, got {arch!r}")
+        if arch == "plain" and c.image_source != "convnext":
+            raise ValueError("input.image_encoder_arch=plain needs input.image_source=convnext (live reference views)")
+        if arch == "plain" and (c.get("image_encoder_fullres", False) or c.image_encoder_input_scale != 1.0):
+            raise ValueError("input.image_encoder_arch=plain: image_encoder_fullres / _input_scale are ConvNeXt-only")
+        return arch
+
+    def _image_level_channels(self):
+        """(040) Channel blocks of the image encoder's per-point output: plain = its levels, convnext =
+        [rgb 3, stage 1 96, stage 2 192 (+ 038 stem)]. None without the live encoder."""
+        c = self.cfg.input
+        if c.image_source != "convnext":
+            return None
+        if self._image_encoder_arch() == "plain":
+            return [int(x) for x in c.image_encoder_plain_channels]
+        fullres = self._fullres_cfg()
+        return [3, 96, 192] + ([fullres["ch"]] if fullres else [])
+
+    def _image_xattn_cfg(self):
+        """(040) kwargs of LevelCrossAttention from `input.image_stream_xattn_*`, or None (concat)."""
+        c = self.cfg.input
+        if c.get("image_stream_fusion", "concat") != "geo_xattn":
+            return None
+        if c.image_source != "convnext":
+            raise ValueError("input.image_stream_fusion=geo_xattn needs input.image_source=convnext")
+        return dict(dim=c.image_stream_xattn_dim, heads=c.image_stream_xattn_heads,
+                    layers=c.image_stream_xattn_layers, mlp_ratio=c.image_stream_xattn_mlp_ratio,
+                    self_layers=c.image_stream_xattn_self_layers, chunk=c.image_stream_xattn_chunk,
+                    grad_checkpoint=c.image_stream_xattn_checkpoint)
 
     def _debug_step(self):
         """(038) `trainer.log_debug_grads`, every `log_debug_every` steps (and a log step, so they are printed)."""
@@ -938,8 +988,8 @@ class Trainer:
         enc = getattr(self.model, "image_encoder", None)
         n = self.cfg.input.image_encoder_freeze_steps
         every = self.cfg.input.get("image_encoder_every", 1)
-        if enc is None or (n <= 0 and every <= 1):
-            return
+        if enc is None or (n <= 0 and every <= 1) or not hasattr(enc, "point_norms"):
+            return   # (040) the plain encoder has no pretrained part: never frozen
         frozen = self.step < n or (every > 1 and self.step % every != 0)
         if getattr(self, "_image_encoder_frozen", None) != frozen:
             for p in enc.parameters():
@@ -1137,6 +1187,11 @@ class Trainer:
             hidden += linears[1:]
         if model.head_mlp is not None:
             hidden += [(f"head_mlp.{n}", m) for n, m in model.head_mlp.named_modules() if isinstance(m, nn.Linear)]
+        if model.image_xattn is not None:
+            # (040) Its hidden Linears (query, attention, MLPs, output); the level projections read the
+            # image features and stay on AdamW unless muon_extend (as the image MLP's first layer).
+            hidden += [(f"image_xattn.{n}", m) for n, m in model.image_xattn.named_modules()
+                       if isinstance(m, nn.Linear) and not n.startswith("level_proj.")]
         # (039) optimizer.muon_extend: Muon on every weight it can take (see OptimizerConfig).
         extend = opt_cfg.get("muon_extend", False)
         x_conv, x_enc_conv, x_cnx = [], [], []   # flattened-conv / Utonia conv / ConvNeXt Muon weights
@@ -1155,8 +1210,14 @@ class Trainer:
             if model.image_mlp is not None:
                 first = next(m for m in model.image_mlp.modules() if isinstance(m, nn.Linear))
                 hidden.append(("image_mlp.0", first))
+            if model.image_xattn is not None:   # (040) the per-level token projections (read the image features)
+                hidden += [(f"image_xattn.level_proj.{i}", m) for i, m in enumerate(model.image_xattn.level_proj)]
             img_enc_x = getattr(model, "image_encoder", None)
-            if img_enc_x is not None:
+            if img_enc_x is not None and hasattr(img_enc_x, "levels"):
+                # (040) plain encoder: every conv but the first (which reads the pixels), flattened
+                convs = [m for m in img_enc_x.levels.modules() if isinstance(m, nn.Conv2d)]
+                x_conv += [m.weight for m in convs[1:]]
+            elif img_enc_x is not None:
                 from models.image_encoder import ConvNeXtLayer
                 for n, m in img_enc_x.stages.named_modules():
                     if isinstance(m, ConvNeXtLayer):
@@ -1185,7 +1246,8 @@ class Trainer:
             update_scale=opt_cfg.muon_update_scale,
         )
         img_enc = getattr(model, "image_encoder", None)
-        img_params = list(img_enc.stages.parameters()) if img_enc is not None else []
+        # The pretrained ConvNeXt's own group; (040) the plain encoder is new and trains in the main groups.
+        img_params = list(img_enc.stages.parameters()) if img_enc is not None and hasattr(img_enc, "stages") else []
         img_ids = {id(p) for p in img_params}
         adamw = [p for p in adamw if id(p) not in img_ids]
         img_params = [p for p in img_params if id(p) not in x_ids]   # (039) minus ConvNeXt's Muon weights
@@ -1209,7 +1271,7 @@ class Trainer:
         # (036) Fusion MLPs (head_mlp, image_mlp): their weight matrices with their own weight decay.
         fusion_groups, fusion_wd = [], opt_cfg.fusion_weight_decay
         if fusion_wd is not None:
-            fusion = {id(m.weight) for mlp in (model.head_mlp, model.image_mlp) if mlp is not None
+            fusion = {id(m.weight) for mlp in (model.head_mlp, model.image_mlp, model.image_xattn) if mlp is not None
                       for m in mlp.modules() if isinstance(m, nn.Linear)}
             f_muon, muon = [p for p in muon if id(p) in fusion], [p for p in muon if id(p) not in fusion]
             f_adamw, adamw = [p for p in adamw if id(p) in fusion], [p for p in adamw if id(p) not in fusion]

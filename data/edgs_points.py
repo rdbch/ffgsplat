@@ -111,6 +111,30 @@ class InputConfig:
     image_encoder_fullres_depth: int = 2
     # Per-point LayerNorm of the stem's channels (gain init 0); off = raw, last conv zero-init.
     image_encoder_fullres_norm: bool = True
+    # (040) Image encoder network (with image_source=convnext, i.e. live features from the reference views).
+    # "convnext": DINOv3 ConvNeXt-T stages 1-2 (+ optional 038 stem), the model before. "plain": one chain
+    # of 3x3 convs from scratch (models/image_encoder.py PlainImageEncoder), level k at stride 2^k with
+    # `image_encoder_plain_channels[k]` channels; per point the raw samples of every level (no RGB, no
+    # frozen phase: image_encoder_freeze_steps / _every / _lr_mult / _pretrained / _weights unused; trains
+    # in the main optimizer groups). Not combinable with image_encoder_fullres or _input_scale.
+    image_encoder_arch: str = "convnext"
+    image_encoder_plain_channels: List[int] = field(default_factory=lambda: [32, 64, 96, 192, 256, 256])
+    # (040) How the image stream turns the per-point encoder features into its output (width
+    # image_stream_out). "concat": image MLP on [features | encoder channels | no-view flag] (the model
+    # before). "geo_xattn": geometry -> image cross-attention over the encoder's levels
+    # (models/image_fusion.py): one token per level (LN + Linear to _dim + level embedding), the query from
+    # the point stream (Utonia + skip), `_layers` pre-norm cross-attention + MLP (x _mlp_ratio) blocks with
+    # `_heads` heads, optional `_self_layers` self-attention blocks over the tokens first; points without
+    # a view get a learned vector. Runs over the points in chunks of `_chunk`, each a gradient checkpoint
+    # (`_checkpoint`). image_stream_dim / _layers are unused with it.
+    image_stream_fusion: str = "concat"
+    image_stream_xattn_dim: int = 256
+    image_stream_xattn_heads: int = 8
+    image_stream_xattn_layers: int = 2
+    image_stream_xattn_mlp_ratio: int = 2
+    image_stream_xattn_self_layers: int = 0
+    image_stream_xattn_chunk: int = 131072
+    image_stream_xattn_checkpoint: bool = True
     # Seed of the `max_points` subset (independent of the training RNG).
     seed: int = 0
     # How the `max_points` subset of the scene points is drawn: "random" (uniform) or

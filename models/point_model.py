@@ -1,7 +1,7 @@
 import math
 import sys
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import torch
 import torch.nn as nn
@@ -114,6 +114,9 @@ class LitePtGSModel(nn.Module):
         fusion_norm: bool = False,
         utonia_cfg: Optional[Dict[str, Any]] = None,
         split_head: bool = False,
+        image_fusion: str = "concat",
+        image_level_channels: Optional[List[int]] = None,
+        image_xattn: Optional[Dict[str, Any]] = None,
     ):
         super().__init__()
         if backbone_input not in ("default", "utonia"):
@@ -213,7 +216,29 @@ class LitePtGSModel(nn.Module):
             out_channels += skip_dim
         # Image stream + fusion (backbone_input="utonia"); nothing otherwise.
         self.image_mlp = self.point_norm = self.image_norm = None
-        if backbone_input == "utonia":
+        # (040) image_fusion="geo_xattn": geometry -> image cross-attention over the encoder's levels
+        # (models/image_fusion.py) instead of the image MLP. Only created when on (strict loads of old runs).
+        self.image_xattn = None
+        if image_fusion not in ("concat", "geo_xattn"):
+            raise ValueError(f"image_fusion must be concat or geo_xattn, got {image_fusion!r}")
+        if image_fusion == "geo_xattn" and backbone_input != "utonia":
+            raise ValueError("image_fusion=geo_xattn needs backbone_input=utonia")
+        if backbone_input == "utonia" and image_fusion == "geo_xattn":
+            from models.image_fusion import LevelCrossAttention
+            if not image_level_channels:
+                raise ValueError("image_fusion=geo_xattn needs the image encoder's level channels")
+            extra = image_channels - sum(image_level_channels) - 1
+            if extra < 0:
+                raise ValueError(f"image_fusion=geo_xattn: {image_channels} image channels < levels "
+                                 f"{sum(image_level_channels)} + flag")
+            image_out = image_out or image_dim
+            self.image_xattn = LevelCrossAttention(image_level_channels, extra, out_channels,
+                                                   out_channels=image_out, **(image_xattn or {}))
+            if fusion_norm:
+                self.point_norm = nn.LayerNorm(out_channels)
+                self.image_norm = nn.LayerNorm(image_out)
+            out_channels += image_out
+        elif backbone_input == "utonia":
             layers, width = [], image_channels
             # Hidden layers `image_dim` wide; the last one `image_out` (default image_dim).
             image_out = image_out or image_dim
@@ -291,7 +316,7 @@ class LitePtGSModel(nn.Module):
         log_scale_ref = point.pop("log_scale_ref", None)
         offset_bound = point.pop("offset_bound", None)
         image_feat = point.pop("image_feat", None)
-        if self.image_mlp is not None and image_feat is None:
+        if (self.image_mlp is not None or self.image_xattn is not None) and image_feat is None:
             raise ValueError("backbone_input='utonia' needs point['image_feat']")
         if self.scale_ref != "none" and log_scale_ref is None:
             raise ValueError("scale_ref='knn' needs point['log_scale_ref']")
@@ -321,8 +346,11 @@ class LitePtGSModel(nn.Module):
             out = out + self.skip_proj(x0)
         elif self.skip == "concat":
             out = torch.cat([out, self.skip_proj(x0)], dim=1)
-        if self.image_mlp is not None:
-            img = self.image_mlp(image_feat.to(out.dtype))
+        if self.image_mlp is not None or self.image_xattn is not None:
+            if self.image_xattn is not None:
+                img = self.image_xattn(out, image_feat)   # the point stream is the query (before its norm)
+            else:
+                img = self.image_mlp(image_feat.to(out.dtype))
             if self.point_norm is not None:
                 out, img = self.point_norm(out), self.image_norm(img)
             if self.zero_stream == "image":

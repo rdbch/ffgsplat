@@ -1844,6 +1844,83 @@ Points jobs 2391–2400 (2 x H200, 4 x 2g, 4 x 1g, one claim dir): ≈4 min per 
 
 ---
 
+## 2026-12-02 · 040 — plain pyramid image encoder + geometry → image cross-attention over the levels (implemented, not trained)
+
+**Why.** The image stream is crucial (stream ablation), but it comes in pieces:
+- a full-resolution stem (038) plus ConvNeXt stages 1–2;
+- three separate per-point samples, each with its own norm, plus raw rgb, concatenated (323 + flag);
+- no /2 level, and nothing coarser than /8;
+- an image MLP that applies the same recipe to every point, so the geometry has no say in which image scale is read.
+
+034f's TTO ceiling (25.5 vs 19.2 dB) and the drift of `image_mlp` / `head_mlp` point at the network,
+not the data. ConvNeXt's backward is ~5 of 8.4 s per step (speed bench). Diagram:
+https://claude.ai/artifact/6X7dRJmALakc7zwiTt2btr (views: now / control / proposed).
+
+**1. `input.image_encoder_arch=plain`** (`models/image_encoder.py` `PlainImageEncoder`). One chain of
+3×3 convs (pad 1), trained from scratch. Level k has stride 2^k and channels
+`input.image_encoder_plain_channels` (default 32 / 64 / 96 / 192 / 256 / 256 at /1 … /32).
+- Each level: conv3×3 (stride 1 for L0, 2 otherwise) → LN → GELU → conv3×3 s1 → + the first conv's activation → LN → GELU.
+- Per point: the raw bilinear sample of every level at `ref_uv`, concatenated: 896 channels, no rgb, no per-point norm (the fusion normalises each level).
+- Unchanged from today: view chunks with one gradient checkpoint each, and exact zeros for no-view points.
+- No frozen phase: `image_encoder_freeze_steps` / `_every` / `_lr_mult` / `_pretrained` / `_weights` are unused with plain.
+- Optimizer: main groups (AdamW lr). With `muon_extend`, every conv except the first goes to Muon flattened (`muon_conv`), like the 038 stem.
+- Rejected with `image_encoder_fullres` or `_input_scale` ≠ 1. Still needs `image_source=convnext`, which now means "live encoder on the reference views".
+- Estimates (formula, not measured): ≈ 2.9 M params, ≈ 23.6 G MACs per 960×540 view (today ≈ 21 G), theoretical RF ≈ 190 px at L5 (today 224 at stage 2).
+
+**2. `input.image_stream_fusion=geo_xattn`** (`models/image_fusion.py` `LevelCrossAttention`). Replaces the image MLP.
+
+```
+t_k = Linear_k(LN_k(level sample k)) + e_k           6 tokens x 256 (e_k: learned level embedding)
+q   = Linear(LN([g | extra]))                        g = point stream (Utonia hypercolumn 256 + skip 128)
+2 x { q = q + CrossAttn(LN(q), LN(T));  q = q + MLP(LN(q)) }   8 heads x 32, MLP 256 -> 512 -> 256
+img = Linear(LN(q))                                  256 -> image_stream_out (384)
+-> fusion_norm, [g | img] -> head MLP (unchanged)
+```
+
+- Flags: `image_stream_xattn_dim` 256, `_heads` 8, `_layers` 2, `_mlp_ratio` 2, `_self_layers` 0 (optional self-attention over the 6 tokens first), `_chunk` 131072, `_checkpoint` true.
+- Only points with a view enter the attention, in point chunks, each a gradient checkpoint. No-view points get a learned vector (`noview`, zero at init), so there is no fully masked softmax.
+- `extra` = the `input.features` channels before the encoder's (none in 036/037).
+- Works with the ConvNeXt encoder too, with levels [rgb 3, stage 1 96, stage 2 192 (+ stem)]: `arch=convnext` + `geo_xattn` is the control that isolates the fusion from the backbone.
+- Optimizer: the hidden Linears go to Muon. The level projections (they read the image features) stay on AdamW unless `muon_extend`. All of its Linears join `fusion_weight_decay`, as the image MLP did.
+- ≈ 1.1 M params. Einsum attention: 1 query against 6 keys, so flash attention would not help.
+
+**Backward compatibility.**
+- Defaults (`convnext`, `concat`) build exactly the model before. No new modules or state-dict keys: `model.image_xattn` is None, and the ConvNeXt encoder only gained a plain-list attribute `level_channels`. Old checkpoints load strictly.
+- All new flags start with `image_encoder_` / `image_stream_`, so the DL3DV scene-cache key is unchanged.
+- `scripts/analysis/skip_vs_backbone.py` assumes `image_mlp`, so it does not support geo_xattn models.
+- Backups of the edited files: `backups/pre040_20261202/`.
+
+**Memory estimate, image side, per 1 M points, fp32, 32-view chunks** (shapes only, ±30 %; the smoke gives the real peak):
+
+| | Today | 040 |
+|---|---|---|
+| encoder recompute peak per view chunk | ≈ 27 GB | ≈ 23 GB (L0 alone ≈ 12.7) |
+| per-point features kept for backward | ≈ 1.3 GB | ≈ 3.6 GB (896 ch) |
+| image MLP vs cross-attention activations | ≈ 11 GB | ≈ 4 GB (chunked, checkpointed) |
+
+**Risks.**
+- Scratch vs pretrained has never been measured here.
+- 12.4 of the 23.6 G MACs run at /1 and /2: memory-bandwidth bound, and with no frozen phase steps may be slower than today.
+- Expect `IMG_CHUNK=16` on 3g slices.
+- The comparison is confounded (two changes at once), hence the `convnext` + `geo_xattn` control.
+
+**Files.**
+- New: `models/image_fusion.py`, `scripts/040_check_image_stream.py` (shapes, no-view zeros, gradients to all levels / projections / query, checkpoint and chunk equivalence, ConvNeXt state dict unchanged, `--bench` time and peak memory at 32 views + 1 M points), `jobs/check_040.slurm`, `jobs/ffgsplat_040_submit.sh` (037kb's recipe, FULLRES=0 + the two flags; `MODE=smoke` = 30 steps on 1 H200).
+- Edited: `models/image_encoder.py`, `models/point_model.py`, `core/trainer.py`, `data/edgs_points.py`.
+- Only `py_compile` and the submit script's `DRY=1` have run: **not run on a GPU yet**.
+**Smoke (job 2421, 2026-12-02; 2 x H200, Utonia-base, 120 scenes, 30 steps):** completed, no errors, eval + save fine.
+- Optimizer printout as planned: `fusion_muon` 1.87 M, plain convs 11 in `muon_conv` (2.91 M), Utonia unchanged.
+- Peak allocated per GPU: **60.5 GiB** (reserved 63.6) vs **40.4 GiB** (43.9) in 037kb's smoke 2378. So the estimate's direction was wrong: the image side costs **~+15–20 GiB** more, not less. Likely cause: the full-resolution levels (L0 /1, L1 /2) recomputed in fp32 per 32-view chunk (+ LayerNorm2d permute copies). Not profiled.
+- Step time after step 10: **3.7–4.7 s** vs 3.1–3.6 s (≈ +20 %). Before step 10: 3.7 vs 1.8 s, because the plain encoder has no frozen phase.
+- Fits a full H200 with room to spare. On a 3g.71gb slice the peak is too close to the limit; use `IMG_CHUNK=16` there.
+- The smoke tests memory and stability only (unseen PSNR 13.7 at step 29 says nothing about quality).
+
+**Run: job 2422** (launched 2026-12-02 ~12:25 UTC). 037kb's layout: DL3DV-1K split `dl3dv_1k133`, 2 x H200, accumulation 2 (4 scenes per update), LR 4e-4, Utonia-base x 0.3, 20k steps, eval / save every 1000. PERC_LAMBDA=0.5 and MUON_EXTEND=1. Compare with 2379 (037kb) step for step.
+
+- The 040 run name still shows `_cnxt_` / `elr…-0.1` from the 036 tag builder; the `040` prefix identifies it.
+
+---
+
 
 ---
 

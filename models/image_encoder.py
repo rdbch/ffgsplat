@@ -133,10 +133,12 @@ class ConvNeXtImageEncoder(nn.Module):
         self.input_scale = 1.0   # < 1: the stages see the views downscaled by this factor (bilinear, antialiased)
         self._encode_fn = self._encode
         self.out_channels = 3 + sum(dims)
+        self.level_channels = [3] + list(dims)   # (040) per-point channel blocks, for image_stream_fusion
         # (038) Only created when on: with it off the module / state dict are exactly as before.
         if fullres:
             self.fullres = FullResStem(**fullres)
             self.out_channels += self.fullres.out_channels
+            self.level_channels.append(self.fullres.out_channels)
         if pretrained:
             from safetensors.torch import load_file
             sd = load_file(weights)
@@ -208,6 +210,93 @@ class ConvNeXtImageEncoder(nn.Module):
         track = torch.is_grad_enabled() and (self._stages_trainable() or self._fullres_trainable())
         for v0 in range(0, V, self.chunk):
             v1 = min(V, v0 + self.chunk)
+            idx = ((slot >= v0) & (slot < v1)).nonzero().squeeze(1)
+            if idx.numel() == 0:
+                continue
+            chunk = torch.stack(list(imgs[v0:v1])) if isinstance(imgs, (list, tuple)) else imgs[v0:v1]
+            ls, u = slot[idx] - v0, uv[idx]
+            if track and self.grad_checkpoint:
+                f = checkpoint(self._chunk, chunk, ls, u, use_reentrant=False)
+            else:
+                f = self._chunk(chunk, ls, u)
+            out = out.index_copy(0, idx, f.float())
+        return out
+
+
+class PlainLevel(nn.Module):
+    """(040) One level of the plain pyramid: conv3x3 (stride `stride`, pad 1) cin -> cout -> LN -> GELU ->
+    conv3x3 s1 cout -> cout -> + (the first conv's activation) -> LN -> GELU."""
+
+    def __init__(self, cin, cout, stride):
+        super().__init__()
+        self.conv1 = nn.Conv2d(cin, cout, 3, stride=stride, padding=1)
+        self.norm1 = LayerNorm2d(cout)
+        self.conv2 = nn.Conv2d(cout, cout, 3, stride=1, padding=1)
+        self.norm2 = LayerNorm2d(cout)
+
+    def forward(self, x):
+        y = F.gelu(self.norm1(self.conv1(x)))
+        return F.gelu(self.norm2(y + self.conv2(y)))
+
+
+class PlainImageEncoder(nn.Module):
+    """(040) `input.image_encoder_arch=plain`: one chain of 3x3 convs, trained from scratch, replacing the
+    ConvNeXt stages 1-2 (+ 038 stem). Level k has stride 2^k (L0 at full resolution, stride 1) and
+    `channels[k]` channels; default 32 / 64 / 96 / 192 / 256 / 256 at /1 ... /32 (theoretical receptive
+    field ~190 px). Per point: the raw samples of every level, bilinear at `ref_uv`, concatenated
+    [P, sum(channels)] (no per-point norm here: the image stream's fusion normalises each level).
+    Points with slot -1 get exact zeros. Chunks of views + one gradient checkpoint per chunk, as
+    ConvNeXtImageEncoder; no frozen phase (every weight is new)."""
+
+    def __init__(self, channels=(32, 64, 96, 192, 256, 256), chunk: int = 16, grad_checkpoint: bool = True,
+                 verbose: bool = True):
+        super().__init__()
+        self.level_channels = [int(c) for c in channels]
+        cins = [3] + self.level_channels[:-1]
+        self.levels = nn.ModuleList([PlainLevel(ci, co, 1 if k == 0 else 2)
+                                     for k, (ci, co) in enumerate(zip(cins, self.level_channels))])
+        self.register_buffer("mean", torch.tensor(IMAGENET_MEAN).view(1, 3, 1, 1), persistent=False)
+        self.register_buffer("std", torch.tensor(IMAGENET_STD).view(1, 3, 1, 1), persistent=False)
+        self.chunk = chunk
+        self.grad_checkpoint = grad_checkpoint
+        self.channels_last = False
+        self._encode_fn = self._encode
+        self.out_channels = sum(self.level_channels)
+        if verbose:
+            n = sum(p.numel() for p in self.parameters()) / 1e6
+            print(f"(040) plain image encoder, {len(self.level_channels)} levels {self.level_channels} "
+                  f"(strides 1..{2 ** (len(self.level_channels) - 1)}), scratch: {n:.2f}M params, "
+                  f"{self.out_channels} ch per point, chunks of {chunk} views, checkpoint {grad_checkpoint}")
+
+    def set_speed(self, channels_last=False, compile_stages=False, input_scale=1.0):
+        if input_scale != 1.0:
+            raise ValueError("input.image_encoder_input_scale is not supported with image_encoder_arch=plain")
+        self.channels_last = channels_last
+        if channels_last:
+            self.levels.to(memory_format=torch.channels_last)
+        if compile_stages:
+            self._encode_fn = torch.compile(self._encode)
+
+    def _encode(self, x):
+        maps = []
+        for level in self.levels:
+            x = level(x)
+            maps.append(x)
+        return maps
+
+    def _chunk(self, imgs, slot, uv):
+        x = (imgs.float() / 255.0 - self.mean) / self.std
+        if self.channels_last:
+            x = x.contiguous(memory_format=torch.channels_last)
+        return torch.cat([bilinear_gather(m, slot, uv) for m in self._encode_fn(x)], dim=1)
+
+    def forward(self, imgs, slot, uv):
+        """imgs: V decoded views [3, H, W] uint8; slot [P] (-1 = none); uv [P, 2] -> [P, sum(channels)] fp32."""
+        P = slot.shape[0]
+        out = torch.zeros(P, self.out_channels, device=slot.device)
+        track = torch.is_grad_enabled() and any(p.requires_grad for p in self.parameters())
+        for v0 in range(0, len(imgs), self.chunk):
+            v1 = min(len(imgs), v0 + self.chunk)
             idx = ((slot >= v0) & (slot < v1)).nonzero().squeeze(1)
             if idx.numel() == 0:
                 continue
