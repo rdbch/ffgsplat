@@ -890,9 +890,16 @@ class Trainer:
             if self.model.image_encoder.out_channels + 1 != self._image_encoder_channels():
                 raise RuntimeError(f"image encoder: {self.model.image_encoder.out_channels} + 1 channels, the model "
                                    f"was built for {self._image_encoder_channels()}")
-            self.model.image_encoder.set_speed(channels_last=in_cfg.image_encoder_channels_last,
-                                               compile_stages=in_cfg.image_encoder_compile,
-                                               input_scale=in_cfg.image_encoder_input_scale)
+            speed = dict(channels_last=in_cfg.image_encoder_channels_last,
+                         compile_stages=in_cfg.image_encoder_compile,
+                         input_scale=in_cfg.image_encoder_input_scale)
+            if in_cfg.get("image_encoder_bf16", False):
+                if self._image_encoder_arch() != "plain":
+                    raise ValueError("input.image_encoder_bf16 needs input.image_encoder_arch=plain")
+                speed["bf16"] = True
+                if self.is_main:
+                    print("(bf16 enc) plain image encoder in bf16 (samples / map gradients fp32)")
+            self.model.image_encoder.set_speed(**speed)
             if self.cfg.trainer.cudnn_benchmark:
                 torch.backends.cudnn.benchmark = True
         elif in_cfg.image_source != "none":

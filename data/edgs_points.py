@@ -98,7 +98,13 @@ class InputConfig:
     # stages get gradients only every this many steps (the per-point LayerNorms train every step).
     image_encoder_checkpoint: bool = True
     image_encoder_channels_last: bool = False
+    # EXPERIMENTAL with the plain encoder: NaN encoder gradients in training with bf16 + compile (smokes
+    # 2494 / 2495, 2026-12-05; not reproduced on random inputs). Do not use for runs.
     image_encoder_compile: bool = False
+    # (plain encoder only) its conv chain in bf16: convs under bf16 autocast, LayerNorms kept in bf16,
+    # samples interpolated and map gradients accumulated in fp32; weights / optimizer stay fp32. Rest of
+    # the model unaffected (unlike trainer.amp). No new weights: checkpoints load either way.
+    image_encoder_bf16: bool = False
     image_encoder_every: int = 1
     # < 1: ConvNeXt runs on the reference views downscaled by this factor (cost ~ factor^2; RGB still
     # sampled at full resolution). Changes the image features (coarser), unlike the options above.

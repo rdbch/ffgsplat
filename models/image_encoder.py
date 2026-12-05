@@ -28,9 +28,19 @@ IMAGENET_STD = (0.229, 0.224, 0.225)
 
 
 class LayerNorm2d(nn.LayerNorm):
-    """LayerNorm over channels of an NCHW tensor (ConvNeXt's channels_first LN)."""
+    """LayerNorm over channels of an NCHW tensor (ConvNeXt's channels_first LN).
+
+    `low_precision` (set by `PlainImageEncoder.set_speed(bf16=True)` only): a bf16 input stays bf16
+    (autocast would run layer_norm in fp32 and return fp32); PyTorch's kernel still accumulates the
+    mean / variance in fp32. Off (default) = the behaviour before."""
+
+    low_precision = False
 
     def forward(self, x):
+        if self.low_precision and x.dtype == torch.bfloat16:
+            with torch.autocast("cuda", enabled=False):
+                return F.layer_norm(x.permute(0, 2, 3, 1), self.normalized_shape, self.weight.to(x.dtype),
+                                    self.bias.to(x.dtype), self.eps).permute(0, 3, 1, 2)
         return F.layer_norm(x.permute(0, 2, 3, 1), self.normalized_shape, self.weight, self.bias,
                             self.eps).permute(0, 3, 1, 2)
 
@@ -65,9 +75,27 @@ class ConvNeXtStage(nn.Module):
         return self.layers(self.downsample_layers(x))
 
 
-def bilinear_gather(fmap, slot, uv):
+class _RowsF32(torch.autograd.Function):
+    """`flat[idx].float()` whose backward sums the gradients of rows that are read several times in
+    fp32 (then casts to flat's dtype): with bf16 maps, many points share a coarse-level pixel."""
+
+    @staticmethod
+    def forward(ctx, flat, idx):
+        ctx.save_for_backward(idx)
+        ctx.shape, ctx.dtype = flat.shape, flat.dtype
+        return flat[idx].float()
+
+    @staticmethod
+    def backward(ctx, grad):
+        (idx,) = ctx.saved_tensors
+        acc = torch.zeros(ctx.shape, dtype=torch.float32, device=grad.device).index_add_(0, idx, grad)
+        return acc.to(ctx.dtype), None
+
+
+def bilinear_gather(fmap, slot, uv, f32_grad=False):
     """Bilinear sample of `fmap` [n, C, h, w] at `uv` [P, 2] ([-1, 1], align_corners=False)
-    in view `slot` [P] (0..n-1). One flat gather for all points, no padding. -> [P, C]."""
+    in view `slot` [P] (0..n-1). One flat gather for all points, no padding. -> [P, C].
+    `f32_grad` (bf16 maps): same forward, the map's gradient accumulated in fp32 (`_RowsF32`)."""
     n, C, h, w = fmap.shape
     flat = fmap.permute(0, 2, 3, 1).reshape(n * h * w, C)
     x = (uv[:, 0].float() + 1.0) * 0.5 * w - 0.5
@@ -78,6 +106,10 @@ def bilinear_gather(fmap, slot, uv):
     x0c, x1c = x0i.clamp(0, w - 1), (x0i + 1).clamp(0, w - 1)
     y0c, y1c = y0i.clamp(0, h - 1), (y0i + 1).clamp(0, h - 1)
     base = slot.long() * (h * w)
+    if f32_grad and flat.dtype != torch.float32:
+        idx = torch.cat([base + y0c * w + x0c, base + y0c * w + x1c, base + y1c * w + x0c, base + y1c * w + x1c])
+        v = _RowsF32.apply(flat, idx).view(4, -1, C)
+        return v[0] * (1 - wx) * (1 - wy) + v[1] * wx * (1 - wy) + v[2] * (1 - wx) * wy + v[3] * wx * wy
     g = lambda yy, xx: flat[base + yy * w + xx].float()
     out = (g(y0c, x0c) * (1 - wx) * (1 - wy) + g(y0c, x1c) * wx * (1 - wy)
            + g(y1c, x0c) * (1 - wx) * wy + g(y1c, x1c) * wx * wy)
@@ -260,6 +292,7 @@ class PlainImageEncoder(nn.Module):
         self.chunk = chunk
         self.grad_checkpoint = grad_checkpoint
         self.channels_last = False
+        self.bf16 = False
         self._encode_fn = self._encode
         self.out_channels = sum(self.level_channels)
         if verbose:
@@ -268,14 +301,32 @@ class PlainImageEncoder(nn.Module):
                   f"(strides 1..{2 ** (len(self.level_channels) - 1)}), scratch: {n:.2f}M params, "
                   f"{self.out_channels} ch per point, chunks of {chunk} views, checkpoint {grad_checkpoint}")
 
-    def set_speed(self, channels_last=False, compile_stages=False, input_scale=1.0):
+    def set_speed(self, channels_last=False, compile_stages=False, input_scale=1.0, bf16=False):
+        """`bf16` (`input.image_encoder_bf16`): the conv chain under bf16 autocast with its LayerNorms
+        kept in bf16 (activations, maps and stored tensors bf16; weights / optimizer fp32); the per-point
+        samples are interpolated in fp32 and the maps' gradients accumulated in fp32."""
         if input_scale != 1.0:
             raise ValueError("input.image_encoder_input_scale is not supported with image_encoder_arch=plain")
+        self.bf16 = bool(bf16)
+        for m in self.modules():
+            if isinstance(m, LayerNorm2d):
+                m.low_precision = self.bf16
         self.channels_last = channels_last
         if channels_last:
             self.levels.to(memory_format=torch.channels_last)
         if compile_stages:
-            self._encode_fn = torch.compile(self._encode)
+            # Static shapes only: with automatic dynamic shapes (a 2nd chunk size -> a dynamic recompile),
+            # inductor's backward under the per-chunk checkpoint failed a stride assert on the LayerNorm
+            # statistics (smoke 2493, torch 2.11; repro scripts/bf16enc_compile_repro.py). The chunk is padded
+            # to a multiple of `compile_pad` views (below), so at most chunk / compile_pad shapes get compiled.
+            import torch._dynamo.config as dcfg
+            for name in ("recompile_limit", "cache_size_limit"):
+                if hasattr(dcfg, name) and getattr(dcfg, name) < 32:
+                    setattr(dcfg, name, 32)
+            self._encode_fn = torch.compile(self._encode, dynamic=False)
+            self.compile_pad = 8
+
+    compile_pad = 0   # > 0 only with compile_stages (see set_speed)
 
     def _encode(self, x):
         maps = []
@@ -286,8 +337,19 @@ class PlainImageEncoder(nn.Module):
 
     def _chunk(self, imgs, slot, uv):
         x = (imgs.float() / 255.0 - self.mean) / self.std
+        if self.compile_pad:
+            # (compiled) one layout + chunk sizes in steps of compile_pad: blank views appended, never sampled
+            # (slot < the real view count), so the output and gradients are those of the real views.
+            pad = -x.shape[0] % self.compile_pad
+            if pad:
+                x = torch.cat([x, x.new_zeros(pad, *x.shape[1:])])
+            x = x.contiguous()
         if self.channels_last:
             x = x.contiguous(memory_format=torch.channels_last)
+        if self.bf16:
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                maps = self._encode_fn(x)
+            return torch.cat([bilinear_gather(m, slot, uv, f32_grad=True) for m in maps], dim=1)
         return torch.cat([bilinear_gather(m, slot, uv) for m in self._encode_fn(x)], dim=1)
 
     def forward(self, imgs, slot, uv):

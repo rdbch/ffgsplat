@@ -2041,6 +2041,46 @@ rising past ~10 % → the 4-sigma offset bound is holding it back. Model, data a
 
 ---
 
+## 2026-12-05 · bf16 image encoder (speed, implemented + smoke-measured, not trained)
+
+**Why.** Where 2470's ~9.2 s / step goes (2 micro-batches per GPU, so ~4.6 s each): the plain image encoder
+(~160 full-resolution reference views per micro-batch; forward, checkpoint recompute, backward) is ~45 % of
+a micro-batch, the largest single cost. Mostly memory-bound per-pixel work (LayerNorm2d permutes, GELU) at L0 / L1.
+
+**`input.image_encoder_bf16`** (plain encoder only; default off; `models/image_encoder.py`): convs under bf16
+autocast, `LayerNorm2d` kept in bf16 (`low_precision`; PyTorch still accumulates the statistics in fp32);
+per-point samples interpolated in fp32; the maps' gradients summed in fp32 (`_RowsF32`, one fused gather of the
+4 bilinear corners). Weights / optimizer fp32; Utonia, fusion, neck untouched. No new weights, scene-cache key
+unchanged. Checks (`scripts/bf16enc_check.py`): sampling forward bit-identical; map gradient error vs fp32
+1.7e-3 (plain bf16 accumulation: 8.8e-3 at L5, ~49 points per pixel); features within 0.6 % (L0) – 2.3 % (L5)
+of fp32; worst parameter-gradient cosine 0.9991. Launch default: `IMG_BF16=1` in `jobs/ffgsplat_041_submit.sh`
+(so also the 2K config); `IMG_BF16=0` = fp32 as 2470.
+
+**Smokes** (`jobs/smoke_bf16enc_041.sh`, 041 recipe, 1 x H200, 120 scenes, 30 steps, section timers; medians of
+steps 11–29, one micro-batch; scene order differs per job, so not paired):
+
+| job | encoder | s / step | encoder fwd | model bwd | peak alloc / reserved GiB |
+|---|---|---|---|---|---|
+| 2488 | fp32 (= 2470) | 4.13 | 0.63 | 2.36 | 51.5 / 55.7 |
+| 2489 | bf16 | 3.70 | 0.50 | 2.03 | 42.1 / 43.9 |
+| 2490 | bf16 + channels_last | 3.68 | 0.49 | 2.02 | 46.1 / 47.2 |
+| 2491 | + chunk 64 | 3.72 | 0.49 | 2.04 | 45.9 / 54.3 |
+| 2492 | + torch.compile (chunk 64) | 3.12 | 0.23 | 1.71 | 54.8 / 68.5 |
+
+- bf16: −0.43 s per micro-batch (−10 %), −9 GiB peak; expected ~0.9 s per 2470-like step. channels_last ~0,
+  chunk 64 no gain (more memory): the chunk size is not the bottleneck. Render + loss is 0.48 s at 32 targets.
+- torch.compile: fastest (−25 %) but **not used**. At chunk 32 the compiled backward failed a stride assert after
+  the dynamic recompile (2493; fixed with static shapes + chunks padded to multiples of 8); then NaN encoder
+  gradients in training (`gradnorm/adamw` and `muon_conv` NaN at step 0 of 2494 and step 14 of 2495), the next
+  forward's NaN features breaking the neck's max-pool argmax ("scatter gather index out of bounds"). Not
+  reproduced on random inputs (`scripts/bf16enc_compile_repro.py`: all padded sizes, matches eager). Kept
+  behind `input.image_encoder_compile` (marked experimental), off everywhere.
+- Quality of bf16 vs fp32 not measured (smokes are time / memory only).
+
+Backups: `backups/pre_bf16enc_20261205/`. Check / repro jobs ran inside the held allocation 2477.
+
+---
+
 
 ---
 
