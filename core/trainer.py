@@ -700,6 +700,19 @@ class TrainerConfig:
     # VGG blocks under bf16 autocast (feature differences and the loss in fp32).
     perceptual_bf16: bool = False
     perceptual_weights: str = "/projects/hpc/radub/GitHub/resplat/pretrained/imagenet-vgg-verydeep-19.mat"
+    # (2026-12-05) Dynamic loss scaling of the model's backward (the render losses are fp32 and give the
+    # Gaussian leaves' gradients; the model's backward starts from those): "auto" = on when backbone.bf16
+    # (Utonia's sparse convs then run in fp16, whose small gradients underflow to 0 without it), "on", "off".
+    # As torch.amp.GradScaler: leaf gradients x scale; after the all-reduce the model gradients are unscaled
+    # and checked; inf / nan -> the update is skipped (LR schedule still advances) and the scale halved;
+    # x2 after `loss_scale_growth` clean updates. Not saved in checkpoints (restarts at loss_scale_init).
+    # Guards (2026-12-06): the scale never drops below loss_scale_min; `loss_scale_max_skips` consecutive
+    # skipped updates stop the run (a persistent inf / nan that halving cannot fix).
+    loss_scale: str = "auto"
+    loss_scale_init: float = 65536.0
+    loss_scale_growth: int = 2000
+    loss_scale_min: float = 1.0
+    loss_scale_max_skips: int = 100
     # MCMC's regularizers (`simple_trainer.py`'s `opacity_reg`/`scale_reg`,
     # 0.01 each in its MCMC preset): weight on the mean activated opacity and
     # the mean activated scale over all Gaussians, pushing them to be as
@@ -914,6 +927,15 @@ class Trainer:
             self.model.image_xattn.bf16 = True
             if self.is_main:
                 print("(bf16 xattn) geo_xattn fusion blocks under bf16 autocast")
+        self._feat_bf16 = bool(self.cfg.input.get("image_stream_feat_bf16", False))
+        if self._feat_bf16:
+            if not (self.cfg.input.get("image_encoder_bf16", False) and self.cfg.input.get("image_stream_xattn_bf16", False)
+                    and self.model.image_xattn is not None and hasattr(self.model.image_encoder, "feat_dtype")):
+                raise ValueError("input.image_stream_feat_bf16 needs image_encoder_arch=plain, image_encoder_bf16, "
+                                 "image_stream_fusion=geo_xattn and image_stream_xattn_bf16")
+            self.model.image_encoder.feat_dtype = torch.bfloat16
+            if self.is_main:
+                print("(bf16 feat) per-point image features + the fusion's image-level inputs stored in bf16 (query stays fp32)")
         if self.cfg.head.get("neck_bf16", False):
             if self.model.neck is None:
                 raise ValueError("head.neck_bf16 needs head.neck")
@@ -927,6 +949,15 @@ class Trainer:
             self.model.backbone.bf16 = True
             if self.is_main:
                 print("(bf16 utonia) Utonia encoder + hypercolumn under bf16 autocast (sparse convs fp16)")
+        ls_mode = self.cfg.trainer.get("loss_scale", "auto")
+        if ls_mode not in ("auto", "on", "off"):
+            raise ValueError(f"trainer.loss_scale must be auto, on or off, got {ls_mode!r}")
+        ls_on = ls_mode == "on" or (ls_mode == "auto" and bb_cfg is not None and bb_cfg.get("bf16", False))
+        self._loss_scale = float(self.cfg.trainer.get("loss_scale_init", 65536.0)) if ls_on else None
+        self._loss_scale_good = self._skipped_steps = self._consec_skips = 0
+        if ls_on and self.is_main:
+            print(f"(loss scale) dynamic loss scaling of the model backward, init {self._loss_scale:g}, "
+                  f"x2 every {self.cfg.trainer.get('loss_scale_growth', 2000)} clean updates")
         if self.is_main and self.model.image_xattn is not None:
             n = sum(p.numel() for p in self.model.image_xattn.parameters()) / 1e6
             print(f"(040) image stream fusion geo_xattn: levels {self._image_level_channels()}, "
@@ -1175,10 +1206,16 @@ class Trainer:
             info = dict(views=vlist, orig=orig, imgs=imgs, vparams=vparams, slot=slot, uv=uv)
         with self._autocast():
             f = self.model.image_encoder(imgs, slot, uv)
-        flag = (slot < 0).float()[:, None]
+        flag = (slot < 0).to(f.dtype)[:, None]
         if return_views:
             return torch.cat([f, flag], dim=1), len(vlist), info
         return torch.cat([f, flag], dim=1), len(vlist)
+
+    def _cat_image_feat(self, base, img):
+        """[point image features | encoder features + flag]: in base's dtype, or bf16 with
+        `input.image_stream_feat_bf16` (the encoder then returns bf16)."""
+        dt = torch.bfloat16 if getattr(self, "_feat_bf16", False) else base.dtype
+        return torch.cat([base.to(dt), img.to(dt)], dim=1)
 
     def _sample_image_aug(self):
         """(037) One global draw of `augment_image` for a training micro-batch (None = off)."""
@@ -1843,9 +1880,13 @@ class Trainer:
             # Batch means over all ranks, for logging.
             l1_sum, ssim_sum, mse_sum, loss_sum = self._all_reduce_mean([l1_sum, ssim_sum, mse_sum, loss_sum])
             self._tick("all_reduce")
+        skipped = self._unscale_grads() if getattr(self, "_loss_scale", None) is not None else False
         debug = self._fullres_stats() if self._debug_step() else {}
         group_norms = {}
-        if self.cfg.optimizer.grad_clip > 0 and self.cfg.optimizer.grad_clip_per_group:
+        if skipped:
+            self.optimizer.zero_grad(set_to_none=True)
+            grad_norm = float("nan")
+        elif self.cfg.optimizer.grad_clip > 0 and self.cfg.optimizer.grad_clip_per_group:
             # (036) Each optimizer group clipped on its own; `grad_norm` = the global norm before clipping.
             for i, group in enumerate(self.optimizer.param_groups):
                 params = [p for p in group["params"] if p.grad is not None]
@@ -1860,7 +1901,8 @@ class Trainer:
         else:
             grad_norm = float("nan")
         lr = self.scheduler.get_last_lr()[0]
-        self.optimizer.step()
+        if not skipped:
+            self.optimizer.step()
         self.scheduler.step()
         self._tick("optim")
 
@@ -1873,6 +1915,8 @@ class Trainer:
             "psnr": -10.0 * math.log10(mse_sum),
             "lr": lr,
             "grad_norm": grad_norm,
+            **({"loss_scale": self._loss_scale, "skipped_steps": self._skipped_steps}
+               if getattr(self, "_loss_scale", None) is not None else {}),
             "sh_degree": parts[0]["sh_degree"],
             "reg": mean("reg"),
             # Mean / max activated scale and mean opacity, to watch for
@@ -1975,7 +2019,8 @@ class Trainer:
             scene = self.scenes[int(batch["scene"][0])]
             targets = np.asarray(scene.train_dataset.indices)[batch["image_id"].numpy()]
             img, num_ref_views = self._image_features(scene, ref, exclude=targets, aug=img_aug)
-            point["image_feat"] = torch.cat([point["image_feat"], img.to(point["image_feat"].dtype)], dim=1)
+            point["image_feat"] = self._cat_image_feat(point["image_feat"], img)
+            del img   # the concat holds the only copy needed (a full [N, C] tensor otherwise alive all step)
 
         # Predict raw GS params for every Gaussian once, with activations as in
         # `simple_trainer.py`'s `rasterize_splats`.
@@ -2097,11 +2142,12 @@ class Trainer:
         self._tick("render_loss")
         split_stats = self._split_head_prepare(leaves, feat)
         # Accumulates into `.grad` (zeroed once per update in `train_step`).
+        s = getattr(self, "_loss_scale", None) or 1.0   # dynamic loss scale (`trainer.loss_scale`), unscaled in train_step
         torch.autograd.backward(
-            list(splats.values()), [leaves[k].grad * weight for k in splats]
+            list(splats.values()), [leaves[k].grad * (weight * s) for k in splats]
         )
         self._tick("model_bwd")
-        split_stats.update(self._split_head_stats(weight))
+        split_stats.update(self._split_head_stats(weight * s))
         return {
             "loss": loss_sum,
             "l1": l1_sum,
@@ -2383,7 +2429,7 @@ class Trainer:
             # Eval views are held-out views: never a reference view, nothing to exclude.
             with torch.no_grad():
                 img, _ = self._image_features(scene, ref)
-            point["image_feat"] = torch.cat([point["image_feat"], img.to(point["image_feat"].dtype)], dim=1)
+            point["image_feat"] = self._cat_image_feat(point["image_feat"], img)
         with bn_batch_stats(self.model, self.cfg.trainer.eval_bn_batch_stats), self._autocast():
             splats = self.model(point, pos_radius=scene.fixed_pos_radius)
         splats = self._sky_sh0_only({k: v.float() for k, v in splats.items()}, feat)
@@ -2474,7 +2520,7 @@ class Trainer:
         if step % self.cfg.trainer.log_train_steps == 0:
             print(f"[step {step}] { {k: v for k, v in metrics.items() if k not in ('image', 'image_scene')} }")
             self.logger.log(
-                {"step": step, **{f"train/{k}": metrics[k] for k in ("loss", "l1", "ssim", "perceptual", "psnr", "lr", "reg", "scale_mean", "scale_max", "scale_num_big", "opacity_mean", "offset_abs_mean", "offset_sat_frac", "mem_gib", "mem_reserved_gib", "step_time", "muon_skipped", "muon_peak_rms") if k in metrics},
+                {"step": step, **{f"train/{k}": metrics[k] for k in ("loss", "l1", "ssim", "perceptual", "psnr", "lr", "reg", "scale_mean", "scale_max", "scale_num_big", "opacity_mean", "offset_abs_mean", "offset_sat_frac", "mem_gib", "mem_reserved_gib", "step_time", "muon_skipped", "muon_peak_rms", "loss_scale", "skipped_steps") if k in metrics},
                  # (036) split-head monitors
                  **{f"train/{k}": v for k, v in metrics.items()
                     if k.startswith(("gradnorm/", "trunk_grad/", "shn_", "offset_bound_", "utonia_", "neck_", "fullres/", "lossgrad/"))}}
@@ -2603,6 +2649,36 @@ class Trainer:
         dist.broadcast(buf, src=0)
         if buf is not t.data:
             t.data.copy_(buf)
+
+    def _unscale_grads(self):
+        """(`trainer.loss_scale`) Divide the model gradients by the loss scale and check them (after the
+        all-reduce: every rank sees the same gradients and decides the same). Returns True if any is
+        inf / nan (update skipped, scale halved); x2 after loss_scale_growth clean updates."""
+        grads = [p.grad for p in self.model.parameters() if p.grad is not None]
+        found = torch.zeros(1, device=self.device)
+        inv = torch.full((1,), 1.0 / self._loss_scale, device=self.device)
+        if grads:
+            torch._amp_foreach_non_finite_check_and_unscale_(grads, found, inv)
+        if found.item() > 0:
+            self._loss_scale = max(self._loss_scale / 2.0, float(self.cfg.trainer.get("loss_scale_min", 1.0)))
+            self._loss_scale_good = 0
+            self._skipped_steps += 1
+            self._consec_skips += 1
+            if self.is_main:
+                print(f"[step {self.step}] (loss scale) inf / nan gradients: update skipped, scale -> {self._loss_scale:g} "
+                      f"({self._consec_skips} in a row, {self._skipped_steps} total)")
+            max_skips = int(self.cfg.trainer.get("loss_scale_max_skips", 100))
+            if max_skips > 0 and self._consec_skips >= max_skips:
+                # Same decision on every rank (identical reduced gradients), so all ranks stop together.
+                raise RuntimeError(f"(loss scale) {self._consec_skips} consecutive updates with inf / nan gradients "
+                                   f"(scale {self._loss_scale:g}): persistent non-finite values, stopping")
+            return True
+        self._consec_skips = 0
+        self._loss_scale_good += 1
+        if self._loss_scale_good >= self.cfg.trainer.get("loss_scale_growth", 2000):
+            self._loss_scale *= 2.0
+            self._loss_scale_good = 0
+        return False
 
     def _all_reduce_grads(self):
         # One flat all-reduce for all gradients. Missing grads become zeros so

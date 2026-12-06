@@ -2136,6 +2136,60 @@ Backups: `backups/pre_wsd_20261205/`.
 
 ---
 
+## 2026-12-05/06 · all-bf16 model + bf16 image features + dynamic loss scaling (2498 OOM) — run on 2 × 3g.71gb (training)
+
+**Why.** Run 2498 (bf16 encoder on 2 × 3g.71gb, see the WSD entry) ran out of memory at step ~1575. The failing
+allocation was 864 MiB = 131072 × 6 × 288 × 4 B, one fusion chunk. Peak memory follows the neck's token count
+(occupied 0.32 cells): 25.3k tokens → 64.7 GiB, 17.4k → 60.1 GiB, typical steps 42–47 GiB. The 120-scene smokes
+never exceed 11.4k tokens, so they did not show it.
+
+**Flags** (all default off; submit switches in `jobs/ffgsplat_041_submit.sh`):
+- `input.image_stream_xattn_bf16` (`XATTN_BF16=1`): the geo_xattn fusion blocks under bf16 autocast.
+- `head.neck_bf16` (`NECK_BF16=1`): the neck's blocks under bf16 autocast.
+- `backbone.bf16` (`UTO_BF16=1`): Utonia + hypercolumn under autocast. spconv has no bf16, so the sparse
+  convs run in **fp16**.
+- `input.image_stream_feat_bf16` (`FEAT_BF16=1`): the per-point image features (encoder samples [N, 896] +
+  no-view flag, the fusion's image-level chunk inputs, their gradients) stored in bf16 instead of fp32. The
+  fusion's query stays fp32; its extra point channel (scale_ref) is rounded to bf16 by the concat (~0.5 %).
+  Needs `IMG_BF16=1 XATTN_BF16=1`.
+- `trainer.loss_scale` (auto | on | off; auto = on with `backbone.bf16`): dynamic loss scaling, because fp16
+  gradients of the sparse convs can underflow. The render loss stays fp32 on detached Gaussian leaves; the
+  model backward is seeded with leaf grads × scale (init 65536). After the all-reduce the gradients are unscaled
+  and checked (`torch._amp_foreach_non_finite_check_and_unscale_`); inf / nan → update skipped (LR schedule
+  advances), scale halved; ×2 after 2000 clean updates. Guards: scale floor `loss_scale_min` 1.0; 100
+  consecutive skips (`loss_scale_max_skips`) stop the run. `loss_scale` and `skipped_steps` go to wandb
+  (`train/`). Not saved in checkpoints (restarts at 65536 on resume).
+- With all flags off the code path is unchanged (independent review).
+
+**Smokes** (30 steps, 1 × 3g.71gb, WSD warmup 10 / ramp 10, Utonia trainable from step 10, perceptual 0.5;
+`mem_gib` = per-step peak allocated):
+
+| job | scenes | flags | peak alloc / reserved GiB | max neck tokens | s / step | loss scale / skips |
+|---|---|---|---|---|---|---|
+| 2504 | 120 | IMG + XATTN + NECK + UTO bf16 | ~42.5 / 43.3 | ~11k | ~5.3 | (none) |
+| 2505 | 120 | + FEAT_BF16 + loss scaling | ~32.3 / 33.1 | ~11k | ~5.3 | 65536 / 0 |
+| 2506 | 5 worst of 2K | same as 2505 | **50.4 / 51.3** | **60.6k** | 5.6–6.7 | 65536 / 0 |
+
+- 2504 → 2505 at matched steps (same scenes and point counts): −6.3 to −10.2 GiB from FEAT_BF16.
+- 2506 uses `data/splits/dl3dv_memtest_worst5.json`: the 5 train scenes with the most 0.32 cells / Utonia
+  voxels in the 042 audit (a4e84d38, f0e9cce7, 8f00c4af, e8b9171c, bb98074d). Per-step tokens (up to 60.6k)
+  exceeded the audit's full-scene maximum (54.4k), so the audit is not an upper bound; not investigated.
+  Peak 50.4 GiB vs 69.75 GiB per slice. 2498 peaked at 64.7 GiB with 25.3k tokens.
+- An independent review of the FEAT_BF16 + loss-scaling code (read-only) found no blockers; its should-fix
+  items (wandb logging of the scale, skip guards) are applied.
+- Untested: the fp16 range of Utonia's sparse convs over a long run (visible as skipped steps in wandb).
+  Quality of the bf16 model vs fp32 not measured.
+
+**Run** `ffgs_041_wsd_allbf16_mig_rcut5` = 2498 + `XATTN_BF16 FEAT_BF16 NECK_BF16 UTO_BF16` (loss scaling on):
+2K split, `dl3dv.max_radius_mult=5`, WSD 20k, perceptual 0.5, MUON_EXTEND=1, 2 × 3g.71gb (gloo), accum 2,
+`cuda_memory_fraction=1.0`, 6-day limit; `results/041_…_20000_wsd_allbf16_mig_rcut5`. Compare with 2497
+(fp32, 2 × H200, same schedule): differs in precision and hardware only.
+
+Backups: `backups/pre_xattnbf16_20261205/`, `backups/pre_featbf16_20261205/`, `backups/pre_lossscale_20261205/`,
+`backups/pre_lsguard_20261206/`.
+
+---
+
 ## Open questions / next
 
 - 040 running as job 2422 (control `convnext` + `geo_xattn` not run).

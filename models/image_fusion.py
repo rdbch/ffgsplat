@@ -119,7 +119,11 @@ class LevelCrossAttention(nn.Module):
             raise ValueError(f"image_feat has {image_feat.shape[1]} channels, expected {E} + {C} + 1")
         flag = image_feat[:, -1]
         q_in = torch.cat([geom, image_feat[:, :E].to(geom.dtype)], dim=1) if E else geom
-        levels = image_feat[:, E:E + C].to(geom.dtype)
+        # bf16 image features (`input.image_stream_feat_bf16`, with self.bf16): levels stay bf16 (the blocks
+        # compute in bf16 anyway; LayerNorms run in fp32). The query input q_in stays fp32, but its extra
+        # channels image_feat[:, :E] (e.g. the scale_ref feature) arrive already rounded to bf16.
+        feat_bf16 = self.bf16 and image_feat.dtype == torch.bfloat16
+        levels = image_feat[:, E:E + C] if feat_bf16 else image_feat[:, E:E + C].to(geom.dtype)
         valid = (flag < 0.5).nonzero().squeeze(1)
         if self.out_proj is None:
             # State mode: points without a view keep h0 (the query projection) + the learned vector.

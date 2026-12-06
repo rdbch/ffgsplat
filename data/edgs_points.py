@@ -143,6 +143,11 @@ class InputConfig:
     # (2026-12-05) The geo_xattn fusion's blocks (`LevelCrossAttention._run`) under bf16 autocast: Linear /
     # einsum in bf16, LayerNorm / softmax fp32 (autocast's rules); weights, optimizer and the fused output stay fp32.
     image_stream_xattn_bf16: bool = False
+    # (2026-12-05) The per-point image features in bf16 instead of fp32: the plain encoder's samples
+    # [N, sum(levels)] (+ no-view flag), the fusion's per-chunk image-level inputs and their gradients.
+    # The fusion's query stays fp32 (its extra point channels, e.g. scale_ref, are rounded to bf16 by the
+    # concat). Needs image_encoder_bf16 + image_stream_xattn_bf16 (that compute is bf16 already).
+    image_stream_feat_bf16: bool = False
     image_stream_xattn_checkpoint: bool = True
     # Seed of the `max_points` subset (independent of the training RNG).
     seed: int = 0

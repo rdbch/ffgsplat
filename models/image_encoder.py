@@ -293,6 +293,7 @@ class PlainImageEncoder(nn.Module):
         self.grad_checkpoint = grad_checkpoint
         self.channels_last = False
         self.bf16 = False
+        self.feat_dtype = torch.float32   # per-point output dtype (bf16 with input.image_stream_feat_bf16)
         self._encode_fn = self._encode
         self.out_channels = sum(self.level_channels)
         if verbose:
@@ -355,7 +356,8 @@ class PlainImageEncoder(nn.Module):
     def forward(self, imgs, slot, uv):
         """imgs: V decoded views [3, H, W] uint8; slot [P] (-1 = none); uv [P, 2] -> [P, sum(channels)] fp32."""
         P = slot.shape[0]
-        out = torch.zeros(P, self.out_channels, device=slot.device)
+        # `feat_dtype` (`input.image_stream_feat_bf16`: bf16): the samples are interpolated in fp32, then stored.
+        out = torch.zeros(P, self.out_channels, device=slot.device, dtype=self.feat_dtype)
         track = torch.is_grad_enabled() and any(p.requires_grad for p in self.parameters())
         for v0 in range(0, len(imgs), self.chunk):
             v1 = min(len(imgs), v0 + self.chunk)
@@ -368,5 +370,5 @@ class PlainImageEncoder(nn.Module):
                 f = checkpoint(self._chunk, chunk, ls, u, use_reentrant=False)
             else:
                 f = self._chunk(chunk, ls, u)
-            out = out.index_copy(0, idx, f.float())
+            out = out.index_copy(0, idx, f.to(out.dtype))
         return out

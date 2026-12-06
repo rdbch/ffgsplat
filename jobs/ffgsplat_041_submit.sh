@@ -55,6 +55,11 @@ if [ "${XATTN_BF16:-0}" = 1 ]; then
 fi
 # NECK_BF16=1: the neck's blocks under bf16 autocast. UTO_BF16=1: Utonia + hypercolumn under bf16 autocast
 # (sparse convs fp16). Both default 0 = fp32.
+# FEAT_BF16=1: the per-point image features (encoder samples, the fusion's saved chunk inputs, their
+# gradients) stored in bf16; needs IMG_BF16=1 XATTN_BF16=1. Default 0 = fp32.
+if [ "${FEAT_BF16:-0}" = 1 ]; then
+    ARGS041+=(input.image_stream_feat_bf16=true)
+fi
 if [ "${NECK_BF16:-0}" = 1 ]; then
     ARGS041+=(head.neck_bf16=true)
 fi
